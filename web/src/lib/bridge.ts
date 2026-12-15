@@ -1,3 +1,4 @@
+import type { OverwriteMode } from '../types/distribution'
 import type {
   AppConfig,
   CardDetail,
@@ -108,6 +109,10 @@ export const backend = {
   startExportData: (opts: { kind: 'list' | 'character' | 'scene'; paths: string[]; outDir: string; format: 'csv' | 'json' | 'txt' }) => callBackend<{ taskId: string }>('start_export_data', opts),
   previewAutoImport: (path: string, game: string) => callBackend<ImportPlan>('preview_auto_import', path, game),
   startAutoImport: (path: string, game: string) => callBackend<{ taskId: string }>('start_auto_import', path, game),
+  startDistributionPreview: (path: string, game: string, mode: OverwriteMode, conversions: string[] = []) =>
+    callBackend<{ taskId: string }>('start_distribution_preview', path, game, mode, conversions),
+  startDistributionInstall: (path: string, game: string, planHash: string, mode: OverwriteMode, confirmed: boolean) =>
+    callBackend<{ taskId: string }>('start_distribution_install', path, game, planHash, mode, confirmed),
   startRecovery: (opts: { path: string; sidecar: string; outDir: string; repair: boolean }) => callBackend<{ taskId: string }>('start_recovery', opts),
   recordLog: (level: string, source: string, message: string) => callBackend<void>('record_log', level, source, message),
   openLogDirectory: () => callBackend<string>('open_log_directory'),

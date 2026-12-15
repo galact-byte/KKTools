@@ -474,7 +474,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {(
                 [
                   { key: 'kk_game_dir', label: '恋活 (KK) 游戏根目录' },
-                  { key: 'kks_game_dir', label: '恋活日光浴 (KKS) 根目录' },
+                  { key: 'kks_game_dir', label: '恋活2 (KKS) 根目录' },
                   { key: 'output_dir', label: '默认导出输出目录' },
                   { key: 'carrier_dir', label: '伪装载体默认目录' },
                 ] as const

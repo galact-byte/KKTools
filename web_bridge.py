@@ -24,7 +24,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from core import (
     catalog,
@@ -282,6 +282,12 @@ class _TaskManager:
             return any(t["status"] == "running" for t in self._tasks.values())
 
 
+class _ReviewedDistribution(NamedTuple):
+    key: tuple[str, str, str, str]
+    has_overwrites: bool
+    conversions: tuple[str, ...]
+
+
 class KKToolsBridge:
     """暴露给前端（pywebview.api / HTTP /api/<method>）的业务接口。"""
 
@@ -291,6 +297,9 @@ class KKToolsBridge:
         self._pack_lock = threading.Lock()
         self._import_lock = threading.Lock()
         self._import_preview: tuple[str, str, dict] | None = None
+        self._distribution_lock = threading.Lock()
+        self._distribution_request = 0
+        self._distribution_preview: _ReviewedDistribution | None = None
         self._window = None
         self._tasks = _TaskManager()
         self._mod_index: mod_index.ModIndex | None = None
@@ -1151,6 +1160,55 @@ class KKToolsBridge:
             return _ok(catalog.set_tags(path, tags))
         except Exception as exc:
             return _err(str(exc))
+
+    def start_distribution_preview(self, path: str, game: str, overwrite: str = 'keep',
+                                   conversions: list[str] | None = None) -> dict:
+        from core import distribution_install
+
+        # A newer request invalidates the previous plan, even if its worker finishes first.
+        with self._distribution_lock:
+            self._distribution_request += 1
+            request = self._distribution_request
+            self._distribution_preview = None
+        if not isinstance(path, str) or not path.strip() or game not in ('KK', 'KKS', 'BOTH'):
+            return _err('请选择配布包和目标游戏')
+        if overwrite not in ('keep', 'ask', 'silent'):
+            return _err('请选择有效的覆盖方式')
+        if conversions is not None and not isinstance(conversions, list):
+            return _err('转换选项无效，请重新预览')
+        choices = list(conversions or [])
+
+        def job(report, cancel):
+            plan = distribution_install.preview(path, game, report, cancel, overwrite=overwrite, conversions=choices)
+            with self._distribution_lock:
+                if request == self._distribution_request and plan['installCount'] and not cancel.is_set():
+                    self._distribution_preview = _ReviewedDistribution(
+                        (path, game, plan['planHash'], overwrite), bool(plan['overwriteCount']), tuple(plan['conversions']))
+            return plan
+
+        return _ok({'taskId': self._tasks.start(job, cancellable=True)})
+
+    def start_distribution_install(self, path: str, game: str, plan_hash: str,
+                                   overwrite: str = 'keep', overwrite_confirmed: bool = False) -> dict:
+        from core import distribution_install
+
+        # Accept only a preview produced by this bridge. Never accept file destinations
+        # from the UI. The worker re-reads the archive and the saved game settings.
+        with self._distribution_lock:
+            preview = self._distribution_preview
+            if not preview or preview.key != (path, game, plan_hash, overwrite):
+                return _err('请按当前配布包、目标游戏和覆盖方式重新预览，再确认安装')
+            if overwrite == 'ask' and preview.has_overwrites and overwrite_confirmed is not True:
+                return _err('请先确认覆盖已有文件')
+            self._distribution_preview = None
+
+        def job(report):
+            with self._import_lock:
+                return distribution_install.apply(path, game, plan_hash, report, overwrite=overwrite,
+                                                  overwrite_confirmed=overwrite_confirmed,
+                                                  conversions=list(preview.conversions))
+
+        return _ok({'taskId': self._tasks.start(job)})
 
     def start_export_data(self, opts: dict) -> dict:
         if not str(opts.get('outDir') or '').strip():

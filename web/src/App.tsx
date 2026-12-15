@@ -64,7 +64,7 @@ const PAGE_DEFAULT_STATUS: Record<PageId, string> = {
   editor: '就绪 · 仅重写修改过的 Parameter 块，其余卡片数据原样保留',
   scene: '就绪 · 选择 Studio 场景卡分析内嵌角色与引用 Mod',
   pack: '就绪 · 支持标准 ZIP、图种/视频载体、多层加密与分卷完整性校验',
-  share: '就绪 · 同名卡自动防覆盖保留，自动提取并打包依赖 Mod',
+  share: '就绪 · 打包分享、导入分享包、安装配布包或整理卡片',
   mod: '就绪 · 支持增量索引缓存、单卡缺失检测与未引用 Mod 归档',
   log: '就绪 · 显示本次会话的全部核心操作记录',
   settings: '就绪 · 主题与壁纸参数实时生效，点击「保存全部设置」写入 config.json',
@@ -1219,6 +1219,7 @@ export const App: React.FC = () => {
 
         {activePage === 'share' && (
           <SharePage
+            config={config}
             defaultOutDir={config.output_dir}
             onNotify={notify}
             onLog={appendLog}

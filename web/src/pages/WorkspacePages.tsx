@@ -1,5 +1,6 @@
 import { AutoImportPanel, DataExportButton, RecoveryPanel } from '../components/WorkflowTools'
 import { ModExchange } from '../components/ModExchange'
+import { DistributionInstaller } from '../components/DistributionInstaller'
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   Archive,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react'
 import { backend, waitTask } from '../lib/bridge'
 import type {
+  AppConfig,
   CardModCheckResult,
   LogEntry,
   ModSummaryItem,
@@ -655,11 +657,13 @@ export const PackPage: React.FC<{
 
 /* ---- 2. 分享整理页（真实接通 core.share） ---- */
 export const SharePage: React.FC<{
+  config: AppConfig
   defaultOutDir: string
   onNotify: (msg: string, tone?: 'info' | 'ok' | 'warn' | 'error') => void
   onLog: (level: LogEntry['level'], source: string, msg: string) => void
-}> = ({ defaultOutDir, onNotify, onLog }) => {
-  const [tab, setTab] = useState<'export' | 'import' | 'organize' | 'convert'>('export')
+}> = ({ config, defaultOutDir, onNotify, onLog }) => {
+  const [tab, setTab] = useState<'export' | 'import' | 'distribution' | 'organize' | 'convert'>('export')
+  const [installBusy, setInstallBusy] = useState(false)
   // 导出态
   const [cardPaths, setCardPaths] = useState<string[]>([])
   const [exportOutDir, setExportOutDir] = useState(defaultOutDir)
@@ -897,11 +901,12 @@ export const SharePage: React.FC<{
     <div className="h-full overflow-y-auto px-5 py-4">
       <div className="mx-auto flex max-w-[1000px] flex-col gap-4 pb-6">
         <div className="kk-surface flex flex-wrap items-center justify-between gap-2 p-4">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 { id: 'export', label: '整理导出分享包', icon: FolderOutput },
                 { id: 'import', label: '导入分享包', icon: FolderInput },
+                { id: 'distribution', label: '配布包智能安装', icon: PackageOpen },
                 { id: 'organize', label: '分类整理目录', icon: Sparkles },
                 { id: 'convert', label: '1代 / 2代互转', icon: ArrowLeftRight },
               ] as const
@@ -911,7 +916,7 @@ export const SharePage: React.FC<{
                 <button
                   key={id}
                   type="button"
-                  disabled={running}
+                  disabled={running || installBusy}
                   onClick={() => setTab(id)}
                   className="inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-[13px] font-semibold transition-colors cursor-pointer"
                   style={{
@@ -927,11 +932,12 @@ export const SharePage: React.FC<{
             })}
           </div>
           <span className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            同名卡自动防覆盖保留 · 完整提取依赖 Mod 与清单
+            {tab === 'distribution' ? '支持文件夹、ZIP、7z、RAR 和分卷压缩包' : '同名卡自动防覆盖保留 · 完整提取依赖 Mod 与清单'}
           </span>
         </div>
 
         <div key={tab} className="kk-tab-enter">
+          {tab === 'distribution' && <DistributionInstaller config={config} onBusyChange={setInstallBusy} />}
           {tab === 'export' && (
             <section className="kk-surface flex flex-col gap-4 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1295,7 +1301,7 @@ export const SharePage: React.FC<{
                   <div className="flex items-center gap-2">
                     {(
                       [
-                        { id: 'KKS', label: '转为 KKS（2代 · 日光浴）' },
+                        { id: 'KKS', label: '转为 KKS（恋活2）' },
                         { id: 'KK', label: '转为 KK（1代 · 原版）' },
                       ] as const
                     ).map((opt) => (

@@ -33,18 +33,31 @@ class ModEntry:
     path: str = ""
 
 
+def manifest_root(archive: zipfile.ZipFile) -> ET.Element:
+    """只读根清单。新索引保留错误原因，旧索引仍将无效清单当作未收录。"""
+    files = [i for i in archive.infolist() if i.filename == "manifest.xml"]
+    if len(files) != 1:
+        raise ValueError("Zipmod缺失根manifest.xml" if not files else "存在重复的根 manifest.xml")
+    if files[0].file_size > 8 * 1024**2:
+        raise ValueError("manifest.xml 过大（>8 MB）")
+    raw = archive.read(files[0])
+    if b"<!DOCTYPE" in raw.replace(b"\0", b"").upper():
+        raise ValueError("manifest.xml 不支持 DOCTYPE")
+    return ET.fromstring(raw)
+
+
 def read_manifest(zip_path: Path) -> ModEntry | None:
     """读取单个 zipmod 的 manifest.xml，返回 ModEntry；无 manifest 或无 guid 则 None。"""
+    result = read_manifest_with_games(zip_path)
+    return result[0] if result else None
+
+
+def read_manifest_with_games(zip_path: Path) -> tuple[ModEntry, tuple[str, ...]] | None:
+    """沿用仓库的 GUID 读取规则，同时保留清单中声明的适用游戏。"""
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            if "manifest.xml" not in zf.namelist():
-                return None
-            raw = zf.read("manifest.xml")
-    except (zipfile.BadZipFile, OSError):
-        return None
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
+            root = manifest_root(zf)
+    except (zipfile.BadZipFile, OSError, ValueError, ET.ParseError, RuntimeError, LookupError):
         return None
 
     def text(tag: str) -> str:
@@ -54,13 +67,14 @@ def read_manifest(zip_path: Path) -> ModEntry | None:
     guid = text("guid")
     if not guid:
         return None
-    return ModEntry(
+    entry = ModEntry(
         guid=guid,
         name=text("name"),
         version=text("version"),
         author=text("author"),
         path=str(zip_path),
     )
+    return entry, tuple(g.text.strip() for g in root.findall("game") if g.text and g.text.strip())
 
 
 def iter_mod_files(dirs: Iterable[str]) -> Iterable[Path]:
@@ -381,7 +395,7 @@ def organize_by_author(
             try:
                 if src.resolve() == dst.resolve():
                     skipped += 1
-                elif dst.exists():
+                elif dst.exists() or dst.is_symlink():
                     skipped += 1
                 else:
                     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +445,7 @@ def archive_unreferenced(
             continue
         dst = archive / src.name
         try:
-            if not dst.exists():
+            if not dst.exists() and not dst.is_symlink():
                 archive.mkdir(parents=True, exist_ok=True)
                 if move:
                     shutil.move(str(src), str(dst))

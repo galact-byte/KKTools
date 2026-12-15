@@ -232,7 +232,9 @@ def _remove_block(card: kk_card.KoikatuCard, name: str) -> None:
     card.blocks.pop(name, None)
 
 
-def _convert_character_bytes(data: bytes, target: TargetGame) -> tuple[bytes, dict]:
+def _convert_character_bytes(
+    data: bytes, target: TargetGame, *, data_id: uuid.UUID | None = None
+) -> tuple[bytes, dict]:
     card = kk_card.KoikatuCard.from_bytes(data)
     src_game = card.game
     if src_game not in ("KK", "KKS"):
@@ -250,13 +252,15 @@ def _convert_character_bytes(data: bytes, target: TargetGame) -> tuple[bytes, di
         card.marker = "【KoiKatuCharaSun】"
         card.version = "0.0.0"
         if "About" not in card.blocks:
+            if data_id is not None and not isinstance(data_id, uuid.UUID):
+                raise CardConvertError("KKS dataID 必须为 UUID")
             about_payload = _pack_mp(
                 {
                     "version": "0.0.0",
                     "language": 0,
                     # Guid.Empty 表示未知原作者，dataID 仍标识本次生成的卡片。
                     "userID": str(uuid.UUID(int=0)),
-                    "dataID": str(uuid.uuid4()),
+                    "dataID": str(data_id if data_id is not None else uuid.uuid4()),
                 }
             )
             _add_block_before_kkex(card, "About", "0.0.0", about_payload)
@@ -362,13 +366,19 @@ def _convert_character_bytes(data: bytes, target: TargetGame) -> tuple[bytes, di
     }
 
 
-def convert_card_bytes(data: bytes, target: TargetGame) -> tuple[bytes, dict]:
-    """将单张 KK / KKS 角色卡转换为目标代；独立服装卡和场景卡明确拒绝。"""
+def convert_card_bytes(
+    data: bytes, target: TargetGame, *, data_id: uuid.UUID | None = None
+) -> tuple[bytes, dict]:
+    """将单张 KK / KKS 角色卡转换为目标代。独立服装卡和场景卡明确拒绝。
+
+    仅在新增 KKS About 块时使用 data_id，使预览和安装能生成相同的副本。
+    未指定时沿用随机 UUID，已有 About 块原样保留。
+    """
     if target not in ("KK", "KKS"):
         raise CardConvertError(f"不支持的目标版本：{target!r}（仅支持 KK / KKS）")
     kind, _, _ = kk_card.classify(data)
     if kind == "character":
-        return _convert_character_bytes(data, target)
+        return _convert_character_bytes(data, target, data_id=data_id)
     if kind == "coordinate":
         raise CardConvertError("暂不支持可靠转换独立服装卡：KK/KKS 共用文件标记，不能通过更换标记判定或转换代数")
     if kind == "scene":

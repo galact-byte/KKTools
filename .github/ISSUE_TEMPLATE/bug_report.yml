@@ -22,7 +22,7 @@ body:
     id: environment
     attributes:
       label: 系统与游戏
-      placeholder: "例如：Windows 11；恋活 1 / 恋活日光浴 / 与游戏无关"
+      placeholder: "例如：Windows 11；恋活 1 / 恋活2 / 与游戏无关"
     validations:
       required: true
   - type: textarea
