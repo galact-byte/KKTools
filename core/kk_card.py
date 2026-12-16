@@ -1,4 +1,4 @@
-"""恋活 (Koikatu / KK) 与 恋活日光浴 (Koikatu Sunshine / KKS) 角色卡解析内核。
+"""恋活 (Koikatu / KK) 与 恋活2 (Koikatu Sunshine / KKS) 角色卡解析内核。
 
 这是整个工具的地基。所有上层模块（编辑、浏览、分享、缺失检测）都依赖这里。
 
@@ -40,7 +40,7 @@ import msgpack
 KNOWN_MARKERS = {
     "【KoiKatuChara】": ("KK", "Koikatu / 恋活"),
     "【KoiKatuCharaSP】": ("KK", "Koikatu Party / 恋活派对"),
-    "【KoiKatuCharaSun】": ("KKS", "Koikatu Sunshine / 恋活日光浴"),
+    "【KoiKatuCharaSun】": ("KKS", "Koikatu Sunshine / 恋活2"),
     "【EmCretraChara】": ("EC", "Emotion Creators"),
 }
 
@@ -69,7 +69,7 @@ class _Reader:
         self.pos = 0
 
     def _need(self, n: int) -> None:
-        if self.pos + n > len(self.data):
+        if n < 0 or self.pos + n > len(self.data):
             raise KKCardError(
                 f"数据越界：位置 {self.pos} 需要 {n} 字节，但只剩 {len(self.data) - self.pos} 字节"
             )
@@ -282,7 +282,7 @@ class BlockInfo:
 
 @dataclass
 class KoikatuCard:
-    """一张已解析的恋活 / 恋活日光浴 角色卡。"""
+    """一张已解析的恋活 / 恋活2 角色卡。"""
 
     path: str | None = None
     thumbnail: bytes = b""          # 列表缩略图 PNG
@@ -508,7 +508,7 @@ class KoikatuCard:
         if out_path.exists() and backup:
             bak = out_path.with_suffix(out_path.suffix + ".bak")
             idx = 1
-            while bak.exists():
+            while bak.exists() or bak.is_symlink():
                 bak = out_path.with_suffix(out_path.suffix + f".bak{idx}")
                 idx += 1
             bak.write_bytes(out_path.read_bytes())
@@ -560,6 +560,38 @@ def classify(data: bytes) -> tuple[str, str, str]:
     return ("other", "?", marker or "")
 
 
+def coordinate_extension(data: bytes) -> tuple[str, bytes | None]:
+    """独立服装使用长度前缀的数据段和尾随的 ExtendedSave 块，没有角色块索引。"""
+    reader = _Reader(data)
+    reader.pos = png_data_length(data)
+    reader.read_int32()  # productNo
+    if reader.read_cs_string() not in COORDINATE_MARKERS:
+        raise KKCardError("不是服装卡")
+    reader.read_cs_string()  # version
+    name = reader.read_cs_string()
+    reader.read(reader.read_int32())
+    if reader.pos == len(data):
+        return name, None
+    if reader.read_cs_string() != "KKEx":
+        raise KKCardError("服装卡扩展数据异常")
+    reader.read_int32()  # ExtendedSave version
+    raw = reader.read(reader.read_int32())
+    if reader.pos != len(data):
+        raise KKCardError("服装卡存在未识别的尾部数据")
+    return name, raw
+
+
+def decode_uar_record(blob: bytes) -> dict:
+    """解码一条原始记录，保留逐物品核验需要的全部字段。"""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise KKCardError("UAR 依赖记录不是二进制数据")
+    record = msgpack.unpackb(blob, raw=False, strict_map_key=False)
+    mid = record.get("ModID") if isinstance(record, dict) else None
+    if not isinstance(mid, str) or not mid:
+        raise KKCardError("UAR 依赖记录缺少有效 ModID")
+    return record
+
+
 def _extract_uar_mod_ids(uar, *, strict: bool = False) -> dict[str, int]:
     """解码角色与场景共用的 UAR 记录；归档使用严格模式，禁止静默跳过坏记录。"""
     out: dict[str, int] = {}
@@ -576,12 +608,7 @@ def _extract_uar_mod_ids(uar, *, strict: bool = False) -> dict[str, int]:
         return out
     for blob in info:
         try:
-            if not isinstance(blob, (bytes, bytearray)):
-                raise KKCardError("UAR 依赖记录不是二进制数据")
-            record = msgpack.unpackb(blob, raw=False, strict_map_key=False)
-            mid = record.get("ModID") if isinstance(record, dict) else None
-            if not isinstance(mid, str) or not mid:
-                raise KKCardError("UAR 依赖记录缺少有效 ModID")
+            mid = decode_uar_record(blob)["ModID"]
             out[mid] = out.get(mid, 0) + 1
         except Exception as exc:  # noqa: BLE001
             if strict:

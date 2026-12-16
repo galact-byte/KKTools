@@ -265,7 +265,7 @@ export function makeDemoDetail(card: CardSummary): CardDetail {
     path: card.path,
     fileName: card.fileName,
     game: card.game,
-    gameName: card.game === 'KKS' ? 'Koikatu Sunshine / 恋活日光浴' : 'Koikatu / 恋活',
+    gameName: card.game === 'KKS' ? 'Koikatu Sunshine / 恋活2' : 'Koikatu / 恋活',
     marker: card.game === 'KKS' ? '【KoiKatuCharaSun】' : '【KoiKatuChara】',
     version: '0.0.0',
     author: card.author || '',

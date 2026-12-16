@@ -186,6 +186,38 @@ def can_close(bridge: KKToolsBridge, confirm=_confirm_windows) -> bool:
     return True
 
 
+def _distribution_drop(event: dict) -> dict | None:
+    """Only the installer marks a drop. Never resolve a browser filename against the cwd."""
+    request = event.get("kkDistributionDropId")
+    if not isinstance(request, str) or not request or len(request) > 64:
+        return None
+    files = (event.get("dataTransfer") or {}).get("files", [])
+    result = {"id": request, "path": ""}
+    if len(files) == 1:
+        raw = files[0].get("pywebviewFullPath")
+        if isinstance(raw, str) and raw:
+            path = Path(raw)
+            if path.is_absolute() and path.name == files[0].get("name"):
+                result["path"] = str(path)
+    return result
+
+
+def _bind_distribution_drop(window) -> None:
+    # React mounts the installer on demand. Its drop event bubbles to the stable
+    # document, where pywebview provides the native file or directory path.
+    from webview.dom import DOMEventHandler
+
+    def on_drop(event):
+        detail = _distribution_drop(event)
+        if detail is not None:
+            window.evaluate_js(
+                "window.dispatchEvent(new CustomEvent('kk-distribution-drop', "
+                "{detail: " + json.dumps(detail) + "}))"
+            )
+
+    window.dom.document.on("drop", DOMEventHandler(on_drop, prevent_default=True))
+
+
 def launch_desktop() -> int:
     """启动 Edge WebView2 原生桌面窗口，内建未保存改动与后台任务关窗保护。"""
     import webview
@@ -207,6 +239,7 @@ def launch_desktop() -> int:
         background_color="#EEF4FC",
     )
     bridge.bind_window(window)
+    window.events.loaded += lambda: _bind_distribution_drop(window)
 
     def _on_closing() -> bool:
         if bridge.has_running_tasks():

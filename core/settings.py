@@ -21,7 +21,7 @@ _CONFIG_PATH = app_dir() / "config.json"
 
 DEFAULTS: dict = {
     "kk_game_dir": "",          # 恋活游戏根目录
-    "kks_game_dir": "",         # 恋活日光浴游戏根目录
+    "kks_game_dir": "",         # 恋活2游戏根目录
     "mod_dirs": [],             # 额外的 Mod 仓库目录（zipmod 所在）
     "output_dir": "",           # 通用输出目录
     "last_browse_dir": "",      # 浏览器上次打开目录

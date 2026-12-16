@@ -74,6 +74,111 @@ def test_batch_failure_does_not_discard_other_results(bridge, tmp_path):
     assert 'error' in jobs[0]
 
 
+def test_distribution_requires_matching_single_use_preview(bridge, tmp_path, monkeypatch):
+    from core import write_guard
+    from test_distributions import _coordinate, _mod, _zip
+
+    monkeypatch.setattr(write_guard, '_process_names', lambda: [])
+    game = tmp_path / 'KK'
+    game.mkdir()
+    settings.save({'kk_game_dir': str(game)})
+    archive = tmp_path / 'outfit.zip'
+    archive.write_bytes(_zip({'clothes.png': _coordinate(), 'shoes.zipmod': _mod()}))
+    path = str(archive)
+    assert not bridge.start_distribution_install(path, 'KK', 'no-preview')['ok']
+    preview = finish(bridge, bridge.start_distribution_preview(path, 'KK'))
+    assert preview['status'] == 'done', preview
+    plan = preview['result']
+    assert plan['installCount'] == 2 and not list(game.iterdir())
+    token = plan['planHash']
+    assert not bridge.start_distribution_install(path, 'KKS', token)['ok']
+    assert not bridge.start_distribution_install(path, 'KK', 'wrong')['ok']
+    assert not bridge.start_distribution_install(path + '.other', 'KK', token)['ok']
+    task = bridge.start_distribution_install(path, 'KK', token)
+    assert not bridge.start_distribution_install(path, 'KK', token)['ok']
+    result = finish(bridge, task)
+    assert result['status'] == 'done', result
+    assert result['result']['copied'] == 2
+    assert (game/'UserData/coordinate/clothes.png').is_file()
+    assert (game/'mods/KKTools/shoes.zipmod').is_file()
+    preview = finish(bridge, bridge.start_distribution_preview(path, 'KK'))['result']
+    assert not preview['installCount']
+    assert not bridge.start_distribution_install(path, 'KK', preview['planHash'])['ok']
+
+
+@pytest.mark.parametrize('mode', ['ask', 'silent'])
+def test_distribution_overwrite_bound_to_preview(bridge, tmp_path, monkeypatch, mode):
+    from core import write_guard
+
+    monkeypatch.setattr(write_guard, '_process_names', lambda: [])
+    game = tmp_path / 'KK'
+    target = game / 'UserData/chara/female/card.png'
+    target.parent.mkdir(parents=True)
+    old = card_at(target).read_bytes()
+    source = card_at(tmp_path / 'card.png')
+    card = KoikatuCard.from_bytes(source.read_bytes())
+    card.update_parameter({'firstname': 'Updated'})
+    card.save(source, backup=False)
+    assert source.read_bytes() != old
+    settings.save({'kk_game_dir': str(game)})
+    path = str(source)
+    assert not bridge.start_distribution_preview(path, 'KK', 'invalid')['ok']
+    plan = finish(bridge, bridge.start_distribution_preview(path, 'KK', mode))['result']
+    assert plan['overwriteCount'] == 1 and plan['overwriteMode'] == mode
+    args = (path, 'KK', plan['planHash'])
+    assert not bridge.start_distribution_install(*args)['ok']
+    if mode == 'ask':
+        assert not bridge.start_distribution_install(*args, 'silent')['ok']
+        assert not bridge.start_distribution_install(*args, mode)['ok']
+        assert not bridge.start_distribution_install(*args, mode, 'true')['ok']
+    assert target.read_bytes() == old and not (game / '.kktools-backups').exists()
+    result = finish(bridge, bridge.start_distribution_install(*args, mode, mode == 'ask'))
+    assert result['status'] == 'done', result
+    assert result['result']['overwritten'] == 1
+    assert target.read_bytes() == source.read_bytes()
+    backup = Path(result['result']['backupRoot']) / 'UserData/chara/female/card.png.bak'
+    assert backup.read_bytes() == old
+    assert not bridge.start_distribution_install(*args, mode, True)['ok']
+
+
+def test_distribution_bridge_remembers_only_reviewed_conversions(bridge, tmp_path, monkeypatch):
+    from core import write_guard
+    from test_card_convert import _make_full_kk_card
+
+    kk, kks = tmp_path / 'KK', tmp_path / 'KKS'
+    kk.mkdir()
+    kks.mkdir()
+    settings.save({'kk_game_dir': str(kk), 'kks_game_dir': str(kks)})
+    monkeypatch.setattr(write_guard, '_process_names', lambda: [])
+    src = tmp_path / 'card.png'
+    src.write_bytes(_make_full_kk_card())
+    path = str(src)
+    original = finish(bridge, bridge.start_distribution_preview(path, 'BOTH'))['result']
+    selected = [original['files'][0]['conversionId']]
+    record = finish(bridge, bridge.start_distribution_preview(path, 'BOTH', 'keep', selected))['result']
+    assert record['installCount'] == 2 and record['planHash'] != original['planHash']
+    assert not bridge.start_distribution_install(path, 'BOTH', original['planHash'])['ok']
+    assert not bridge.start_distribution_install(path, 'KK', record['planHash'])['ok']
+    result = finish(bridge, bridge.start_distribution_install(path, 'BOTH', record['planHash']))
+    assert result['result']['copied'] == 2
+    assert (kk / 'UserData/chara/female/card.png').read_bytes() == src.read_bytes()
+    assert KoikatuCard.load(kks / 'UserData/chara/female/card-KKTools自动转换.png').game == 'KKS'
+    assert not bridge.start_distribution_install(path, 'BOTH', record['planHash'])['ok']
+
+
+def test_distribution_preview_invalidated_by_new_request(bridge, tmp_path, monkeypatch):
+    from core import distribution_install
+
+    def fake_preview(path, game, progress, cancel, *, overwrite, conversions):
+        return {'planHash': 'first', 'installCount': 1, 'overwriteCount': 0, 'conversions': conversions}
+
+    monkeypatch.setattr(distribution_install, 'preview', fake_preview)
+    src = str(tmp_path)
+    assert finish(bridge, bridge.start_distribution_preview(src, 'KK'))['status'] == 'done'
+    assert not bridge.start_distribution_preview('', 'KK')['ok']
+    assert not bridge.start_distribution_install(src, 'KK', 'first')['ok']
+
+
 def test_auto_import_previews_and_routes_versions_without_overwrite(bridge, tmp_path):
     pkg = tmp_path / 'pkg'; pkg.mkdir()
     kk = tmp_path / 'KK'; kk.mkdir()
