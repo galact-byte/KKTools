@@ -58,7 +58,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
         </div>
 
         <p
-          className="mt-3 whitespace-pre-line text-[13px] leading-relaxed"
+          className="mt-3 max-h-[60vh] overflow-y-auto whitespace-pre-line break-words text-[13px] leading-relaxed"
           style={{ color: 'var(--text)' }}
         >
           {dialog.message}

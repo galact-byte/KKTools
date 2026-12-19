@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import lzma
 import shutil
+import struct
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -22,6 +26,9 @@ from typing import Callable, Iterable
 from core.kk_card import KoikatuCard, extract_mod_ids
 
 MOD_SUFFIXES = (".zipmod", ".zip")
+# ZIP 中央目录和不同压缩算法可能在打开归档、读取清单或校验 CRC 时分别报错。
+ZIP_READ_ERRORS = (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, RuntimeError,
+                   LookupError, EOFError, OverflowError, struct.error, zlib.error, lzma.LZMAError)
 
 
 @dataclass
@@ -33,18 +40,34 @@ class ModEntry:
     path: str = ""
 
 
+def manifest_root(archive: zipfile.ZipFile) -> ET.Element:
+    """只读根清单。新索引保留错误原因，旧索引仍将无效清单当作未收录。"""
+    files = [i for i in archive.infolist() if i.filename == "manifest.xml"]
+    if len(files) != 1:
+        raise ValueError("Zipmod缺失根manifest.xml" if not files else "存在重复的根 manifest.xml")
+    if files[0].file_size > 8 * 1024**2:
+        raise ValueError("manifest.xml 过大（>8 MB）")
+    raw = archive.read(files[0])
+    if b"<!DOCTYPE" in raw.replace(b"\0", b"").upper():
+        raise ValueError("manifest.xml 不支持 DOCTYPE")
+    try:
+        return ET.fromstring(raw)
+    except (ET.ParseError, LookupError) as exc:
+        raise ValueError(f"manifest.xml 解析失败，{exc}") from exc
+
+
 def read_manifest(zip_path: Path) -> ModEntry | None:
     """读取单个 zipmod 的 manifest.xml，返回 ModEntry；无 manifest 或无 guid 则 None。"""
+    result = read_manifest_with_games(zip_path)
+    return result[0] if result else None
+
+
+def read_manifest_with_games(zip_path: Path) -> tuple[ModEntry, tuple[str, ...]] | None:
+    """沿用仓库的 GUID 读取规则，同时保留清单中声明的适用游戏。"""
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            if "manifest.xml" not in zf.namelist():
-                return None
-            raw = zf.read("manifest.xml")
-    except (zipfile.BadZipFile, OSError):
-        return None
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
+            root = manifest_root(zf)
+    except ZIP_READ_ERRORS:
         return None
 
     def text(tag: str) -> str:
@@ -54,13 +77,14 @@ def read_manifest(zip_path: Path) -> ModEntry | None:
     guid = text("guid")
     if not guid:
         return None
-    return ModEntry(
+    entry = ModEntry(
         guid=guid,
         name=text("name"),
         version=text("version"),
         author=text("author"),
         path=str(zip_path),
     )
+    return entry, tuple(g.text.strip() for g in root.findall("game") if g.text and g.text.strip())
 
 
 def iter_mod_files(dirs: Iterable[str]) -> Iterable[Path]:
@@ -113,6 +137,7 @@ class ModIndex:
         new_entries: dict[str, ModEntry] = {}
         new_files: dict[str, tuple] = {}
         files = list(iter_mod_files(dirs))
+        scanned_paths = {str(p) for p in files}
         total = len(files)
         done = 0
         to_read: list[Path] = []
@@ -151,9 +176,13 @@ class ModIndex:
             old = old_files.get(sp)
             if old is not None and (old[0], old[1]) == fp:
                 guid = old[2]
+                # 同 GUID 的上次代表文件可能在本次手选的扫描目录之外。
+                if guid and (guid not in old_entries or old_entries[guid].path not in scanned_paths):
+                    to_read.append(p)
+                    continue
                 new_files[sp] = old
-                if guid and guid in old_entries:
-                    new_entries[old_entries[guid].guid] = old_entries[guid]
+                if guid:
+                    new_entries[guid] = old_entries[guid]
                 done += 1
             else:
                 to_read.append(p)
@@ -183,6 +212,23 @@ class ModIndex:
         self.files = new_files
         return self
 
+    def with_installed(self, paths: Iterable[str]) -> "ModIndex":
+        """仅重读已提交的文件，保留上次手选目录中的其他记录和在用的旧快照。"""
+        changed = dict.fromkeys(Path(p) for p in paths)
+        updated = ModIndex(
+            entries={g: e for g, e in self.entries.items() if Path(e.path) not in changed},
+            files={p: fp for p, fp in self.files.items() if Path(p) not in changed},
+        )
+        for path in changed:
+            # 覆盖可能发生在同一秒，大小也可能相同，不能依据旧指纹复用清单。
+            entry = read_manifest(path)
+            if entry is None:
+                raise ValueError(f"无法读取安装后的 Mod 清单：{path}")
+            st = path.stat()
+            updated.files[str(path)] = (int(st.st_mtime), st.st_size, entry.guid)
+            updated.entries[entry.guid] = entry
+        return updated
+
     def save(self, path: str | Path) -> None:
         data = {
             "entries": {
@@ -191,7 +237,15 @@ class ModIndex:
             },
             "files": {sp: list(fp) for sp, fp in self.files.items()},
         }
-        Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        target = Path(path)
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+        try:
+            with temp:
+                json.dump(data, temp, ensure_ascii=False)
+            Path(temp.name).replace(target)
+        except BaseException:
+            Path(temp.name).unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: str | Path) -> "ModIndex":
@@ -381,7 +435,7 @@ def organize_by_author(
             try:
                 if src.resolve() == dst.resolve():
                     skipped += 1
-                elif dst.exists():
+                elif dst.exists() or dst.is_symlink():
                     skipped += 1
                 else:
                     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +485,7 @@ def archive_unreferenced(
             continue
         dst = archive / src.name
         try:
-            if not dst.exists():
+            if not dst.exists() and not dst.is_symlink():
                 archive.mkdir(parents=True, exist_ok=True)
                 if move:
                     shutil.move(str(src), str(dst))

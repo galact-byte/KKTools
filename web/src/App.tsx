@@ -64,7 +64,7 @@ const PAGE_DEFAULT_STATUS: Record<PageId, string> = {
   editor: '就绪 · 仅重写修改过的 Parameter 块，其余卡片数据原样保留',
   scene: '就绪 · 选择 Studio 场景卡分析内嵌角色与引用 Mod',
   pack: '就绪 · 支持标准 ZIP、图种/视频载体、多层加密与分卷完整性校验',
-  share: '就绪 · 同名卡自动防覆盖保留，自动提取并打包依赖 Mod',
+  share: '就绪 · 打包分享、导入分享包、安装配布包或整理卡片',
   mod: '就绪 · 支持增量索引缓存、单卡缺失检测与未引用 Mod 归档',
   log: '就绪 · 显示本次会话的全部核心操作记录',
   settings: '就绪 · 主题与壁纸参数实时生效，点击「保存全部设置」写入 config.json',
@@ -144,6 +144,7 @@ export const App: React.FC = () => {
 
   // Mod / 场景 / 更新 / 日志 / 设置状态
   const [mods, setMods] = useState<ModSummaryItem[]>([])
+  const modIndexVersion = useRef(0)
   const [scanningMods, setScanningMods] = useState(false)
   const [modScanProgress, setModScanProgress] = useState('')
   const [sceneResult, setSceneResult] = useState<SceneAnalysisResult | null>(null)
@@ -834,9 +835,11 @@ export const App: React.FC = () => {
 
   const handleCheckEditorMods = async () => {
     if (!editorCard || editorCard.isDemo) return
+    const version = modIndexVersion.current
     setCheckingEditorMods(true)
     const res = await backend.checkCardMods(editorCard.path)
     setCheckingEditorMods(false)
+    if (version !== modIndexVersion.current) return
     if (!res.ok || !res.data) {
       notify(`缺失检测失败：${res.error}`, 'error')
       return
@@ -877,7 +880,25 @@ export const App: React.FC = () => {
     }
   }
 
+  const invalidateModChecks = () => {
+    setEditorModCheck(null)
+    setModalModCheck(null)
+    return ++modIndexVersion.current
+  }
+
+  const refreshCachedMods = async () => {
+    const version = invalidateModChecks()
+    const res = await backend.getCachedMods()
+    if (version !== modIndexVersion.current) return
+    if (res.ok && res.data) {
+      setMods(res.data.items)
+    } else {
+      notify('无法刷新 Mod 列表，请在 Mod 仓库重新扫描。', 'warn')
+    }
+  }
+
   const handleScanMods = async () => {
+    const version = modIndexVersion.current
     setScanningMods(true)
     setModScanProgress('正在准备扫描 Mod 目录…')
     const dirs: string[] = []
@@ -902,6 +923,9 @@ export const App: React.FC = () => {
       notify(`Mod 索引失败：${done.error}`, 'error')
       return
     }
+    // 较早的扫描可能在安装后才被轮询到，此时以后台最新快照为准。
+    if (version !== modIndexVersion.current) return refreshCachedMods()
+    invalidateModChecks()
     setMods(done.data.items)
     notify(`Mod 索引完成，共 ${done.data.total} 个 zipmod`, 'ok')
     appendLog('ok', 'MOD', `增量索引完成：${done.data.total} 个 zipmod`)
@@ -1219,6 +1243,8 @@ export const App: React.FC = () => {
 
         {activePage === 'share' && (
           <SharePage
+            config={config}
+            onInstalled={() => void refreshCachedMods()}
             defaultOutDir={config.output_dir}
             onNotify={notify}
             onLog={appendLog}
@@ -1339,9 +1365,11 @@ export const App: React.FC = () => {
         }}
         onCheckCardMods={async () => {
           if (!modalCard || modalCard.isDemo) return
+          const version = modIndexVersion.current
           setModalCheckingMods(true)
           const res = await backend.checkCardMods(modalCard.path)
           setModalCheckingMods(false)
+          if (version !== modIndexVersion.current) return
           if (!res.ok || !res.data) {
             notify(`缺失检测失败：${res.error}`, 'error')
             return

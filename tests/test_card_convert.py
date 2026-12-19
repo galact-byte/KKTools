@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import struct
 import time
+import uuid
 from pathlib import Path
 
 import msgpack
@@ -42,7 +43,7 @@ def _unpack_custom(raw: bytes) -> tuple[dict, dict, dict, list[bytes]]:
     return segs[0], segs[1], segs[2], raws
 
 
-def _make_full_kk_card(*, with_kkex: bool = True) -> bytes:
+def _make_full_kk_card(*, with_kkex: bool = True, about: dict | None = None) -> bytes:
     thumb = _make_png((80, 140, 220))
     face_png = _make_png((220, 140, 160))
     custom_raw = _pack_custom(
@@ -112,11 +113,14 @@ def _make_full_kk_card(*, with_kkex: bool = True) -> bytes:
         ("Parameter", "0.0.5", msgpack.packb(param, use_bin_type=True, use_single_float=True)),
         ("Status", "0.0.0", msgpack.packb(status, use_bin_type=True, use_single_float=True)),
     ]
+    if about is not None:
+        blocks.append(("About", "0.0.0", msgpack.packb(about, use_bin_type=True)))
     if with_kkex:
         kkex = {
             "com.bepis.sideloader.universalautoresolver": [
                 1,
-                {"info": [msgpack.packb({"ModID": "demo.mod.pack"}, use_bin_type=True)]},
+                {"info": [msgpack.packb({"ModID": "demo.mod.pack", "CategoryNo": 105, "Slot": 1,
+                                         "Property": "outfit0.ChaFileClothes.ClothesTop"}, use_bin_type=True)]},
             ],
             "marco.authordata": [1, {"Authors": msgpack.packb(["MillenniumMaker"], use_bin_type=True)}],
         }
@@ -238,6 +242,44 @@ def test_kk_to_kks_and_roundtrip_back_to_kk_preserves_float32_and_blocks():
     assert all(b"\xcb" not in seg for seg in b_raws)
     assert back.blocks["Coordinate"] == orig.blocks["Coordinate"]
     assert back.blocks["KKEx"] == orig.blocks["KKEx"]
+
+
+def test_explicit_kks_data_id_reproduces_preview_bytes():
+    source = _make_full_kk_card()
+    data_id = uuid.UUID("d412ceba-cbd7-59fe-8431-d3a670e46ef4")
+    preview, _ = card_convert.convert_card_bytes(source, "KKS", data_id=data_id)
+    installed, _ = card_convert.convert_card_bytes(source, "KKS", data_id=data_id)
+    assert preview == installed
+    about = kk_card.KoikatuCard.from_bytes(installed).get_block_dict("About")
+    assert about["dataID"] == str(data_id)
+    assert about["userID"] == str(uuid.UUID(int=0))
+
+
+def test_manual_kks_conversion_generates_a_new_uuid4_each_time():
+    source = _make_full_kk_card()
+    manual_ids = set()
+    for _ in range(2):
+        manual, _ = card_convert.convert_card_bytes(source, "KKS")
+        about = kk_card.KoikatuCard.from_bytes(manual).get_block_dict("About")
+        identifier = uuid.UUID(about["dataID"])
+        assert identifier.version == 4
+        manual_ids.add(identifier)
+    assert len(manual_ids) == 2
+
+
+def test_explicit_kks_data_id_preserves_existing_about_and_kk_has_no_about():
+    about = {"version": "0.0.0", "language": 1, "userID": str(uuid.uuid4()), "dataID": str(uuid.uuid4())}
+    source = _make_full_kk_card(about=about)
+    converted, _ = card_convert.convert_card_bytes(source, "KKS", data_id=uuid.uuid4())
+    original_about = kk_card.KoikatuCard.from_bytes(source).blocks["About"]
+    assert kk_card.KoikatuCard.from_bytes(converted).blocks["About"] == original_about
+    back, _ = card_convert.convert_card_bytes(converted, "KK", data_id=uuid.uuid4())
+    assert "About" not in kk_card.KoikatuCard.from_bytes(back).blocks
+
+
+def test_invalid_explicit_kks_data_id_is_rejected():
+    with pytest.raises(card_convert.CardConvertError, match="UUID"):
+        card_convert.convert_card_bytes(_make_full_kk_card(), "KKS", data_id="not-a-uuid")
 
 
 def test_coordinate_header_conversion_and_error_guards():

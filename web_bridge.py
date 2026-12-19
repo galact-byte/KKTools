@@ -24,7 +24,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from core import (
     catalog,
@@ -282,6 +282,14 @@ class _TaskManager:
             return any(t["status"] == "running" for t in self._tasks.values())
 
 
+class _ReviewedDistribution(NamedTuple):
+    key: tuple[str, str, str, str]
+    has_overwrites: bool
+    conversions: tuple[str, ...]
+    mod_paths: tuple[str, ...]
+    choices: tuple[tuple[str, bool], ...]
+
+
 class KKToolsBridge:
     """暴露给前端（pywebview.api / HTTP /api/<method>）的业务接口。"""
 
@@ -291,8 +299,12 @@ class KKToolsBridge:
         self._pack_lock = threading.Lock()
         self._import_lock = threading.Lock()
         self._import_preview: tuple[str, str, dict] | None = None
+        self._distribution_lock = threading.Lock()
+        self._distribution_request = 0
+        self._distribution_preview: _ReviewedDistribution | None = None
         self._window = None
         self._tasks = _TaskManager()
+        self._mod_index_lock = threading.RLock()
         self._mod_index: mod_index.ModIndex | None = None
         self._latest_release: updater.Release | None = None
         self._pending_update_artifact: Path | None = None
@@ -1152,6 +1164,75 @@ class KKToolsBridge:
         except Exception as exc:
             return _err(str(exc))
 
+    def start_distribution_preview(self, path: str, game: str, overwrite: str = 'keep',
+                                   conversions: list[str] | None = None,
+                                   choices: dict[str, bool] | None = None) -> dict:
+        from core import distribution_install
+
+        # A newer request invalidates the previous plan, even if its worker finishes first.
+        with self._distribution_lock:
+            self._distribution_request += 1
+            request = self._distribution_request
+            self._distribution_preview = None
+        if not isinstance(path, str) or not path.strip() or game not in ('KK', 'KKS', 'BOTH'):
+            return _err('请选择配布包和目标游戏')
+        if overwrite not in ('keep', 'ask', 'silent'):
+            return _err('请选择有效的覆盖方式')
+        if conversions is not None and not isinstance(conversions, list):
+            return _err('转换选项无效，请重新预览')
+        if choices is not None and (not isinstance(choices, dict) or any(
+                not isinstance(key, str) or not key or type(value) is not bool for key, value in choices.items())):
+            return _err('安装选项无效，请重新预览')
+        options = dict(overwrite=overwrite, conversions=list(conversions or []))
+        if choices:
+            options['choices'] = dict(choices)
+
+        def job(report, cancel):
+            plan = distribution_install.preview(path, game, report, cancel, **options)
+            with self._distribution_lock:
+                if (request == self._distribution_request and plan['installCount']
+                        and not plan.get('installBlocked') and not cancel.is_set()):
+                    self._distribution_preview = _ReviewedDistribution(
+                        (path, game, plan['planHash'], overwrite), bool(plan['overwriteCount']), tuple(plan['conversions']),
+                        tuple(row['destination'] for row in plan.get('files', [])
+                              if row['kind'] == 'mod' and row['action'] in ('copy', 'overwrite')),
+                        tuple(plan.get('choices', {}).items()),
+                    )
+            return plan
+
+        return _ok({'taskId': self._tasks.start(job, cancellable=True)})
+
+    def start_distribution_install(self, path: str, game: str, plan_hash: str,
+                                   overwrite: str = 'keep', overwrite_confirmed: bool = False) -> dict:
+        from core import distribution_install
+
+        # Accept only a preview produced by this bridge. Never accept file destinations
+        # from the UI. The worker re-reads the archive and the saved game settings.
+        with self._distribution_lock:
+            preview = self._distribution_preview
+            if not preview or preview.key != (path, game, plan_hash, overwrite):
+                return _err('请按当前配布包、目标游戏和覆盖方式重新预览，再确认安装')
+            if overwrite == 'ask' and preview.has_overwrites and overwrite_confirmed is not True:
+                return _err('请先确认覆盖已有文件')
+            self._distribution_preview = None
+
+        def job(report):
+            with self._import_lock:
+                result = distribution_install.apply(path, game, plan_hash, report, overwrite=overwrite,
+                                                    overwrite_confirmed=overwrite_confirmed,
+                                                    conversions=list(preview.conversions),
+                                                    choices=dict(preview.choices))
+                if preview.mod_paths:
+                    try:
+                        report(0, 1, '正在更新 Mod 索引…')
+                        self._index_installed_mods(preview.mod_paths)
+                    except Exception as exc:
+                        logging.getLogger('kktools').exception('配布包安装完成，但 Mod 索引更新失败')
+                        result['indexWarning'] = f'请在 Mod 仓库重新扫描，索引更新失败：{exc}'
+                return result
+
+        return _ok({'taskId': self._tasks.start(job)})
+
     def start_export_data(self, opts: dict) -> dict:
         if not str(opts.get('outDir') or '').strip():
             return _err('请选择导出目录')
@@ -1208,14 +1289,29 @@ class KKToolsBridge:
     # ---- 分享与整理（core.share） ----
 
     def _ensure_mod_index(self) -> mod_index.ModIndex:
-        if self._mod_index is not None:
+        with self._mod_index_lock:
+            if self._mod_index is None:
+                self._mod_index = mod_index.ModIndex.load(_mod_cache_path())
             return self._mod_index
-        cache = _mod_cache_path()
-        if cache.is_file():
-            self._mod_index = mod_index.ModIndex.load(cache)
-            return self._mod_index
-        self._mod_index = mod_index.ModIndex()
-        return self._mod_index
+
+    def _rebuild_mod_index(self, dirs, progress=None) -> mod_index.ModIndex:
+        # 从读取旧快照到发布必须串行，避免安装前开始的扫描覆盖新索引。
+        with self._mod_index_lock:
+            previous = self._ensure_mod_index()
+            index = mod_index.ModIndex().build(dirs, previous=previous, progress=progress)
+            index.save(_mod_cache_path())
+            self._mod_index = index
+            return index
+
+    def _index_installed_mods(self, paths: tuple[str, ...]) -> None:
+        with self._mod_index_lock:
+            index = self._ensure_mod_index()
+            if not index.entries:
+                # 首次建立索引时也收录原有 Mod，否则分享导出会漏掉它们。
+                index = mod_index.ModIndex().build(settings.guess_mod_dirs())
+            self._mod_index = index.with_installed(paths)
+            # 即使写缓存失败，当前会话仍可使用新索引。安装已提交，不再回滚。
+            self._mod_index.save(_mod_cache_path())
 
     def start_share_export(self, opts: dict[str, Any]) -> dict[str, Any]:
         card_paths = [str(p) for p in (opts.get("cardPaths") or []) if p and Path(p).is_file()]
@@ -1230,14 +1326,13 @@ class KKToolsBridge:
             return _err("请选择分享包输出目录")
 
         def job(report: Callable[[int, int, str], None]) -> dict[str, Any]:
-            idx = self._ensure_mod_index()
-            if not idx.entries:
-                dirs = [d for d in settings.guess_mod_dirs() if Path(d).is_dir()]
-                if dirs:
-                    report(10, 100, "首次构建 Mod 索引以匹配依赖…")
-                    idx.build(dirs)
-                    idx.save(_mod_cache_path())
-                    self._mod_index = idx
+            with self._mod_index_lock:
+                idx = self._ensure_mod_index()
+                if not idx.entries:
+                    dirs = [d for d in settings.guess_mod_dirs() if Path(d).is_dir()]
+                    if dirs:
+                        report(10, 100, "首次构建 Mod 索引以匹配依赖…")
+                        idx = self._rebuild_mod_index(dirs)
             res = share.build_share_package(
                 card_paths,
                 idx,
@@ -1334,18 +1429,14 @@ class KKToolsBridge:
             return _err("尚未配置有效的 Mod 目录，请先在「外观与设置」中填写游戏目录")
 
         def job(report: Callable[[int, int, str], None]) -> dict[str, Any]:
-            prev = self._ensure_mod_index()
-            idx = mod_index.ModIndex().build(
+            idx = self._rebuild_mod_index(
                 target_dirs,
-                previous=prev if prev.files else None,
                 progress=lambda cur, total, name: report(
                     cur,
                     max(total, 1),
                     f"索引 ({cur}/{total})：{Path(name).name}" if name else f"整理索引 ({cur}/{total})…",
                 ),
             )
-            idx.save(_mod_cache_path())
-            self._mod_index = idx
             items = self._serialize_mods(idx)
             return {"total": len(items), "items": items}
 
@@ -1357,10 +1448,7 @@ class KKToolsBridge:
             target_dirs = [d for d in (dirs or settings.guess_mod_dirs()) if d and Path(d).is_dir()]
             if not target_dirs:
                 return _err("尚未配置有效的 Mod 目录")
-            prev = self._ensure_mod_index()
-            idx = mod_index.ModIndex().build(target_dirs, previous=prev if prev.files else None)
-            idx.save(_mod_cache_path())
-            self._mod_index = idx
+            idx = self._rebuild_mod_index(target_dirs)
             items = self._serialize_mods(idx)
             return _ok({"total": len(items), "items": items})
         except Exception as exc:  # noqa: BLE001
