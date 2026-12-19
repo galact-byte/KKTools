@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import lzma
 import shutil
+import struct
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -22,6 +26,9 @@ from typing import Callable, Iterable
 from core.kk_card import KoikatuCard, extract_mod_ids
 
 MOD_SUFFIXES = (".zipmod", ".zip")
+# ZIP 中央目录和不同压缩算法可能在打开归档、读取清单或校验 CRC 时分别报错。
+ZIP_READ_ERRORS = (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, RuntimeError,
+                   LookupError, EOFError, OverflowError, struct.error, zlib.error, lzma.LZMAError)
 
 
 @dataclass
@@ -43,7 +50,10 @@ def manifest_root(archive: zipfile.ZipFile) -> ET.Element:
     raw = archive.read(files[0])
     if b"<!DOCTYPE" in raw.replace(b"\0", b"").upper():
         raise ValueError("manifest.xml 不支持 DOCTYPE")
-    return ET.fromstring(raw)
+    try:
+        return ET.fromstring(raw)
+    except (ET.ParseError, LookupError) as exc:
+        raise ValueError(f"manifest.xml 解析失败，{exc}") from exc
 
 
 def read_manifest(zip_path: Path) -> ModEntry | None:
@@ -57,7 +67,7 @@ def read_manifest_with_games(zip_path: Path) -> tuple[ModEntry, tuple[str, ...]]
     try:
         with zipfile.ZipFile(zip_path) as zf:
             root = manifest_root(zf)
-    except (zipfile.BadZipFile, OSError, ValueError, ET.ParseError, RuntimeError, LookupError):
+    except ZIP_READ_ERRORS:
         return None
 
     def text(tag: str) -> str:
@@ -127,6 +137,7 @@ class ModIndex:
         new_entries: dict[str, ModEntry] = {}
         new_files: dict[str, tuple] = {}
         files = list(iter_mod_files(dirs))
+        scanned_paths = {str(p) for p in files}
         total = len(files)
         done = 0
         to_read: list[Path] = []
@@ -165,9 +176,13 @@ class ModIndex:
             old = old_files.get(sp)
             if old is not None and (old[0], old[1]) == fp:
                 guid = old[2]
+                # 同 GUID 的上次代表文件可能在本次手选的扫描目录之外。
+                if guid and (guid not in old_entries or old_entries[guid].path not in scanned_paths):
+                    to_read.append(p)
+                    continue
                 new_files[sp] = old
-                if guid and guid in old_entries:
-                    new_entries[old_entries[guid].guid] = old_entries[guid]
+                if guid:
+                    new_entries[guid] = old_entries[guid]
                 done += 1
             else:
                 to_read.append(p)
@@ -197,6 +212,23 @@ class ModIndex:
         self.files = new_files
         return self
 
+    def with_installed(self, paths: Iterable[str]) -> "ModIndex":
+        """仅重读已提交的文件，保留上次手选目录中的其他记录和在用的旧快照。"""
+        changed = dict.fromkeys(Path(p) for p in paths)
+        updated = ModIndex(
+            entries={g: e for g, e in self.entries.items() if Path(e.path) not in changed},
+            files={p: fp for p, fp in self.files.items() if Path(p) not in changed},
+        )
+        for path in changed:
+            # 覆盖可能发生在同一秒，大小也可能相同，不能依据旧指纹复用清单。
+            entry = read_manifest(path)
+            if entry is None:
+                raise ValueError(f"无法读取安装后的 Mod 清单：{path}")
+            st = path.stat()
+            updated.files[str(path)] = (int(st.st_mtime), st.st_size, entry.guid)
+            updated.entries[entry.guid] = entry
+        return updated
+
     def save(self, path: str | Path) -> None:
         data = {
             "entries": {
@@ -205,7 +237,15 @@ class ModIndex:
             },
             "files": {sp: list(fp) for sp, fp in self.files.items()},
         }
-        Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        target = Path(path)
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+        try:
+            with temp:
+                json.dump(data, temp, ensure_ascii=False)
+            Path(temp.name).replace(target)
+        except BaseException:
+            Path(temp.name).unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: str | Path) -> "ModIndex":

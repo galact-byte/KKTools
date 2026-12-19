@@ -4,7 +4,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import lzma
 import math
 import re
 import shutil
@@ -13,17 +12,18 @@ import struct
 import subprocess
 import tempfile
 import zipfile
-import zlib
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path, PureWindowsPath
 
+import msgpack
 from PIL import Image
 
 from core import kk_card, resource_index, settings, write_guard
 from core.inventory import additional_dirs, check_cancel, digest_file, fingerprint, linked, walk
-from core.mod_index import manifest_root
+from core.mod_index import ZIP_READ_ERRORS, manifest_root
 from core.sevenzip import engine as _engine
+from core.zip_names import decode_names
 
 
 _MAX_EXPANDED = 8 * 1024**3
@@ -33,6 +33,7 @@ _MAX_PIXELS = 4096**2
 _FIRST_PART = re.compile(r"(?i)(.+\.(?:7z|zip))\.(\d{3,})$|(.+\.part)(\d+)\.rar$")
 _SIDE_PART = re.compile(r"\.[zr]\d{2,}", re.I)
 _MEMBER_TYPES = {".png", ".jpg", ".jpeg", ".txt", ".zipmod", ".zip"}
+_FILE_ERRORS = ZIP_READ_ERRORS + (csv.Error, kk_card.KKCardError, SyntaxError, Image.DecompressionBombError)
 _PREVIEW = re.compile(r"(?i)preview|readme|^tips|说明|指南|导引|预览|效果图|使用方法")
 
 
@@ -64,14 +65,17 @@ def _zip_special(entry):
     return kind not in (0, stat.S_IFREG, stat.S_IFDIR) or bool(entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _is_mod_zip(path):
+def _is_mod_zip(path, *, probe=False):
     if path.suffix.lower() != ".zip":
         return False
     try:
         with zipfile.ZipFile(path) as z:
             return any(e.filename.casefold() == "manifest.xml" and not _zip_special(e) for e in z.infolist())
-    except (OSError, ValueError, zipfile.BadZipFile):
-        return False
+    except ZIP_READ_ERRORS:
+        if probe:
+            # 分组时先按外层压缩包处理，由解包阶段统一报告原因。
+            return False
+        raise
 
 
 def _sources(root, event):
@@ -85,7 +89,7 @@ def _sources(root, event):
             path = path.with_name(first if part[1] else first + ".rar")
         elif _SIDE_PART.fullmatch(path.suffix):
             path = path.with_suffix(".rar" if path.suffix[1].lower() == "r" else ".zip")
-        elif path.suffix.lower() not in (".zip", ".rar", ".7z") or _is_mod_zip(path):
+        elif path.suffix.lower() not in (".zip", ".rar", ".7z") or _is_mod_zip(path, probe=True):
             loose.append(path)
             continue
         archives[path] = None
@@ -144,32 +148,23 @@ def _member_name(name):
     return value
 
 
-def _zip_members(archive):
+def _zip_members(archive, *, encoding_warnings=None, verify_only=False):
     if len(archive.infolist()) > _MAX_ENTRIES:
         raise ValueError(_ARCHIVE_LIMIT_MESSAGE)
-    known_roots = {e.orig_filename.partition("/")[0] for e in archive.infolist()
-                   if e.flag_bits & 0x800 and not _zip_special(e)}
-    for entry in archive.infolist():
-        if _zip_special(entry):
-            continue
-        name = entry.orig_filename
-        # 部分 ZIP 混用 UTF-8 和旧代码页。仅用已声明的同名顶层目录核对旧编码。
-        if not entry.flag_bits & 0x800:
-            raw = name.encode("cp437")
-            for codec in ("utf-8", "cp932", "gbk"):
-                try:
-                    decoded = raw.decode(codec)
-                except UnicodeError:
-                    continue
-                if codec == "utf-8" or ("/" in decoded and decoded.partition("/")[0] in known_roots):
-                    name = decoded
-                    break
+    entries = [e for e in archive.infolist() if not _zip_special(e)]
+    # zipmod 按整包复制，核验其原始内部路径，不猜测代码页。
+    names = {} if verify_only else decode_names(entries, validate_original=_member_name)
+    for entry in entries:
         if entry.flag_bits & 1:
             raise ValueError("压缩包有密码，请先解压，再选择解压后的文件夹")
-        yield _member_name(name), entry.file_size, None if entry.is_dir() else entry
+        name, uncertain = names.get(entry, (entry.orig_filename, False))
+        name = _member_name(name)
+        if uncertain and encoding_warnings is not None:
+            encoding_warnings.add(name)
+        yield name, entry.file_size, None if entry.is_dir() else entry
 
 
-def _verify_mod(path, event):
+def _verify_mod(path, event, *, invalid_manifest=False):
     """只允许完整的资源归档。zipmod 永远按原包复制，绝不解出其中的文件。"""
     executable = (".exe", ".dll", ".dl_", ".com", ".msi", ".cmd", ".bat", ".ps1", ".vbs",
                   ".scr", ".lnk", ".url", ".hta", ".js", ".jar", ".py", ".sh")
@@ -177,12 +172,17 @@ def _verify_mod(path, event):
         # 整包复制无法仅排除其中的特殊成员，故忽略该 Mod，继续处理其他资源。
         if any(_zip_special(entry) for entry in z.infolist()):
             return False
+        # 已确认清单无效时仅完成上面的链接过滤，保留首个错误，不重复解析 XML。
+        if invalid_manifest:
+            return True
         manifest = manifest_root(z)
         if manifest.tag != "manifest" or len(manifest.findall("guid")) != 1:
             raise ValueError("Zipmod XML格式异常或 GUID 不唯一")
+        if len(manifest.findall("version")) > 1:
+            raise ValueError("manifest.xml 包含多个版本号，无法确定 Mod 版本")
         names = set()
         total = 0
-        for name, size, member in _zip_members(z):
+        for name, size, member in _zip_members(z, verify_only=True):
             check_cancel(event)
             key = name.casefold()
             total += size
@@ -209,21 +209,32 @@ def _copy_limited(src, dest, limit, event):
         total += len(chunk)
         if total > limit:
             raise ValueError("归档展开量超过限制")
-        dest.write(chunk)
+        if dest is not None:
+            dest.write(chunk)
 
 
-def _seven(path, member, dest, limit, event):
+def _seven(path, member, dest, limit, event, *, test=False):
     # 只接收标准输出。即使归档实际内容与列表不符，解压器也不能按成员名创建文件。
     exe = _engine()
-    cmd = ["l", "-slt", "-ba"] if member is None else ["x", "-so", "-spd"]
+    if test:
+        cmd = ["t"]
+    else:
+        cmd = ["l", "-slt", "-ba"] if member is None else ["x", "-so", "-spd"]
     args = [str(exe), *cmd, "-sccUTF-8", "-bd", "--", str(path)]
     if member is not None:
         args.append(member)
-    with subprocess.Popen(args, cwd=exe.parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    with subprocess.Popen(args, cwd=exe.parent, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL if test else subprocess.PIPE,
                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         try:
-            count = _copy_limited(proc.stdout, dest, limit, event)
-            if proc.wait() != 0:
+            count = 0 if test else _copy_limited(proc.stdout, dest, limit, event)
+            while proc.poll() is None:
+                check_cancel(event)
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+            if proc.returncode != 0:
                 raise ValueError("归档读取失败，请检查分卷、密码和文件完整性")
             return count
         finally:
@@ -266,7 +277,7 @@ def _seven_members(path, event):
 
 
 @contextmanager
-def _unpack(path, root, event):
+def _unpack(path, root, event, *, encoding_warnings=None):
     volumes = _volumes(path)
     if not volumes:
         yield []
@@ -285,27 +296,38 @@ def _unpack(path, root, event):
     with (zipfile.ZipFile(path) if is_zip else nullcontext()) as archive:
         members = []
         names = set()
-        total = 0
-        for name, size, member in (_zip_members(archive) if archive else _seven_members(path, event)):
+        total = required = 0
+        test_archive = False
+        listing = _zip_members(archive, encoding_warnings=encoding_warnings) if archive else _seven_members(path, event)
+        for name, size, member in listing:
             check_cancel(event)
             if name.casefold() in names:
                 raise ValueError(f"归档内路径重复 {name}")
             names.add(name.casefold())
-            if member is None or Path(name).suffix.lower() not in _MEMBER_TYPES:
+            if member is None:
                 continue
             total += size
             if size < 0 or total > _MAX_EXPANDED:
                 raise ValueError(_ARCHIVE_LIMIT_MESSAGE)
-            members.append((name, size, member))
-        if total > shutil.disk_usage(tmp).free:
+            # 不安装的普通附件也可能暴露整包 CRC 错误。ZIP 流式校验，7z/RAR 一次测试整包。
+            keep = Path(name).suffix.lower() in _MEMBER_TYPES
+            if keep:
+                required += size
+            elif not archive:
+                test_archive = True
+                continue
+            members.append((name, size, member, keep))
+        if required > shutil.disk_usage(tmp).free:
             raise ValueError("临时卷可用空间不足")
+        if test_archive:
+            _seven(path, None, None, 0, event, test=True)
         with tempfile.TemporaryDirectory(prefix="kktools-inventory-", dir=tmp) as work:
             files = []
-            for i, (name, size, member) in enumerate(members):
+            for i, (name, size, member, keep) in enumerate(members):
                 check_cancel(event)
                 suffix = Path(name).suffix.lower()
                 target = Path(work) / f"{i}{suffix}"
-                with target.open("xb") as out:
+                with (target.open("xb") if keep else nullcontext()) as out:
                     if archive:
                         with archive.open(member) as src:
                             actual = _copy_limited(src, out, size, event)
@@ -313,7 +335,8 @@ def _unpack(path, root, event):
                         actual = _seven(path, member, out, size, event)
                 if size != actual:
                     raise ValueError(f"归档成员长度不符 {name}")
-                files.append((name, target))
+                if keep:
+                    files.append((name, target))
             if _volumes(path) != volumes:
                 raise ValueError("压缩包已更新，请重新扫描")
             yield files
@@ -328,9 +351,17 @@ def _pixels(src, dimensions=None):
         return image.width, image.height, hashlib.sha256(image.convert("RGBA").tobytes()).hexdigest()
 
 
+def _unpack_texture(value):
+    """将确切的二进制解码失败与未支持的插件格式分开。"""
+    try:
+        return resource_index.unpack_extension(value)
+    except (ValueError, TypeError, OverflowError, msgpack.UnpackException, kk_card.KKCardError) as exc:
+        raise kk_card.KKCardError(resource_index.read_error(exc)) from exc
+
+
 def _textures(plugin, entry):
     """只遍历有实际引用的贴图，保留独立于纹理 ID 的槽位和换装信息。"""
-    unpack = resource_index.unpack_extension
+    unpack = _unpack_texture
     data = entry[1]
     if not data:
         return
@@ -358,15 +389,15 @@ def _textures(plugin, entry):
 
 def _match_textures(cards, candidates, event):
     dimensions = {tuple(p["size"]) for p in candidates if "size" in p}
-    for card, path in cards:
+    for card, path, _ in cards:
         check_cancel(event)
         matched = defaultdict(list)
         errors = []
         try:
             ex = resource_index.card_extensions(path)
-        except (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration,
-                OSError, struct.error, kk_card.KKCardError) as exc:
-            errors.append(str(exc))
+        except (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration, OverflowError,
+                OSError, struct.error, msgpack.UnpackException, kk_card.KKCardError) as exc:
+            errors.append(resource_index.read_error(exc))
             ex = {}
         card["textureCounts"] = {}
         card["ksoxSlots"] = []
@@ -384,7 +415,7 @@ def _match_textures(cards, candidates, event):
                         dict(use, id=str(tex_id)) for tex_id, (_, uses) in textures.items() for use in uses
                     ]
                 if plugin == "MaterialEditor":
-                    stored = resource_index.unpack_extension(ex[key][1].get("TextureDictionary") or {})
+                    stored = _unpack_texture(ex[key][1].get("TextureDictionary") or {})
                     card["unusedMaterialTextures"] = sorted(str(k) for k in stored if k not in textures)
                 for tex_id, (blob, uses) in textures.items():
                     check_cancel(event)
@@ -404,11 +435,18 @@ def _match_textures(cards, candidates, event):
                             continue
                         matched[p["path"]].append({"card": card["path"], "plugin": plugin, "id": str(tex_id),
                                                   "match": mode, "uses": uses})
-            except (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration) as exc:
+            except kk_card.KKCardError as exc:
+                message = f"{plugin} 贴图数据损坏，{exc}"
+                errors.append(message)
+                card.setdefault("fileError", message)
+            except (ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration, OverflowError) as exc:
                 errors.append(f"{plugin} 引用未解析 {exc}")
         if errors:
             card["textureErrors"] = errors
             card["reason"] += "，内嵌贴图出现问题，请核验"
+        if card.get("fileError"):
+            card.update(state="broken", target="", reason=card["fileError"])
+            matched.clear()
         for p in candidates:
             if p["path"] in matched:
                 p["matches"].extend(matched[p["path"]])
@@ -435,6 +473,9 @@ def _assign_card_target(row, game):
     kind = row["kind"]
     effective = row["game"] if row["game"] != "?" else (game if kind != "character" else "")
     row.update(targetGame=effective, target="")
+    if row.get("fileError"):
+        row["reason"] = row["fileError"]
+        return
     if game and effective and game != effective:
         row["reason"] = "属于另一游戏，保留原卡"
     elif not effective:
@@ -455,8 +496,11 @@ def _assign_card_target(row, game):
 def _assign_shaders(row, game):
     if game:
         row["shaders"] = resource_index.shader_names(row, game)
-        if not row["error"] and row.get("shaderOnly") and not row["shaders"]:
-            row["error"] = row["reason"] = f"着色器包未声明适用于 {game} 的着色器"
+        if not row["error"] and row.get("shaderOnly"):
+            if game in row.get("incompleteShaderGames", ()):
+                row["error"] = row["reason"] = f"着色器包缺少 {game} 声明的资源或名称"
+            elif not row["shaders"]:
+                row["error"] = row["reason"] = f"着色器包未声明适用于 {game} 的着色器"
 
 
 def _inspect(source, name, path, game, event):
@@ -493,8 +537,13 @@ def _inspect(source, name, path, game, event):
             out.update(kind="unknown", reason="未知 PNG 尾部数据，待确认")
             return out
         out.update({k: info[k] for k in ("kind", "game", "sex", "author", "authors", "state", "refs", "errors", "shaders")})
+        if "uarState" in info:
+            out["uarState"] = info["uarState"]
         if info.get("uarOnlyFailure"):
             out["uarOnlyFailure"] = True
+        elif info["state"] == "broken" and info.get("uarState") != "unreadable":
+            detail = info["errors"][-1] if info["errors"] else "无法解析卡片"
+            out["fileError"] = f"错误：卡片数据异常，{detail}"
         out["name"] = info["name"] or out["name"]
         _assign_card_target(out, game)
     elif signature == kk_card.PNG_SIGNATURE:
@@ -512,8 +561,11 @@ def _inspect(source, name, path, game, event):
     elif path.suffix.lower() == ".zipmod" or _is_mod_zip(path):
         package = resource_index.describe_package(path)
         out.update({k: package[k] for k in ("guid", "author", "version", "games", "error")})
-        out.update(kind="mod", name=package["name"] or out["name"], referencedBy=[], reason=package["error"] or "待核验引用",
-                   shaders=package["shaders"], shaderGames=package.get("shaderGames", {}), shaderOnly=package.get("shaderOnly", False))
+        if out["error"]:
+            out["error"] = f"Mod 清单无法读取，{out['error']}"
+        out.update(kind="mod", name=package["name"] or out["name"], referencedBy=[], reason=out["error"] or "待核验引用",
+                   shaders=package["shaders"], shaderGames=package.get("shaderGames", {}),
+                   incompleteShaderGames=package.get("incompleteShaderGames", []), shaderOnly=package.get("shaderOnly", False))
         _assign_shaders(out, game)
         games = {resource_index.game_code(x) for x in package["games"]}
         if len(games) == 1:
@@ -541,24 +593,17 @@ def _shoe_parameters(path):
         return False
 
 
-def _group(source, members, game, event, on_character=None):
-    files, cards, textures = [], [], []
-    for name, path in members:
-        check_cancel(event)
-        before = fingerprint(path)
+def _inspect_member(source, name, path, size, game, event):
+    """隔离已经从来源中完整读取的单个成员，不在这里处理解压、取消或来源变化。"""
+    row = None
+    try:
         row = _inspect(source, name, path, game, event)
-        if row["kind"] == "character" and on_character is not None:
-            on_character(row, path)
-        if row["kind"] in ("character", "coordinate"):
-            cards.append((row, path))
-        elif row["kind"] == "png" and "matches" in row:
-            textures.append(row)
-        elif row["kind"] == "txt":
+        if row["kind"] == "txt":
             row["_shoe"] = _shoe_parameters(path)
         elif row["kind"] == "mod":
-            try:
-                if not _verify_mod(path, event):
-                    continue
+            if not _verify_mod(path, event, invalid_manifest=bool(row["error"])):
+                return None
+            if not row["error"]:
                 items = {}
                 for item in resource_index.iter_package_items(path):
                     check_cancel(event)
@@ -566,26 +611,54 @@ def _group(source, members, game, event, on_character=None):
                     # 同一类别和 Slot 出现两行时，不能凭遍历顺序认定鞋名。
                     items[key] = None if key in items else item["name"]
                 row["_items"] = items
-            except (ValueError, IndexError, KeyError, RuntimeError, EOFError, csv.Error, zipfile.BadZipFile,
-                    zlib.error, lzma.LZMAError) as exc:
-                if not row["error"]:
-                    row["error"] = row["reason"] = f"Mod 无法核验 {exc}"
+        return row
+    except _FILE_ERRORS as exc:
+        cause = resource_index.read_error(exc)
+        if row and row["kind"] == "mod":
+            row["error"] = row["reason"] = row["error"] or f"Mod 无法核验，{cause}"
+            return row
+        return dict(source=str(source), path=name, name=Path(name).name, bytes=size,
+                    sha256=row["sha256"] if row else "", kind="unknown", target="", game="?",
+                    reason=f"文件读取失败，{cause}")
+
+
+def _group(source, members, game, event, on_character=None):
+    files, cards, textures = [], [], []
+    for name, path in members:
+        check_cancel(event)
+        before = fingerprint(path)
+        row = _inspect_member(source, name, path, before[1], game, event)
         if fingerprint(path) != before:
             raise ValueError(f"配布包文件已更新{name}")
+        if row is None:
+            continue
+        if row["kind"] in ("character", "coordinate") and not row.get("fileError"):
+            cards.append((row, path, before))
+        elif row["kind"] == "png" and "matches" in row:
+            textures.append(row)
         files.append(row)
     _match_textures(cards, textures, event)
+    for card, path, before in cards:
+        check_cancel(event)
+        if on_character is not None and card["kind"] == "character" and not card.get("fileError"):
+            on_character(card, path)
+        if fingerprint(path) != before:
+            raise ValueError(f"配布包文件已更新{card['path']}")
     return files
 
 
 def _link_resources(files, game, stiletto_version, issues, *, for_install=False):
-    """按整包核验。不能把不同版本的物品表拼接成一个满足要求的版本。"""
+    """安装按游戏和 GUID 关联 Mod。只读盘点另核实物品，鞋跟配置始终需要准确的鞋名。"""
     mods, shoes = defaultdict(list), defaultdict(list)
+    txts = defaultdict(list)
     conflicts = set()
     for row in files:
-        if row["kind"] == "mod" and not row["error"]:
+        if row["kind"] == "mod" and not row["error"] and not row.get("supersededBy"):
             mods[row["guid"]].append(row)
+        elif row["kind"] == "txt":
+            txts[row["name"]].append(row)
     for card in files:
-        if card["kind"] not in ("character", "coordinate"):
+        if card["kind"] not in ("character", "coordinate") or card.get("fileError"):
             continue
         needed = defaultdict(list)
         for ref in card["refs"]:
@@ -593,24 +666,21 @@ def _link_resources(files, game, stiletto_version, issues, *, for_install=False)
         card["missing"], card["conflicts"], card["otherSources"] = [], [], []
         mismatched = 0
         for guid, refs in needed.items():
-            for ref in refs:
-                valid = resource_index._property_valid(ref)
-                if valid is None:
-                    ref["propertyState"] = "unknown"
-                elif valid:
-                    ref["propertyState"] = "verified"
-                else:
-                    ref["propertyState"] = "conflict"
-                    mismatched += 1
-            if any(r["propertyState"] == "conflict" for r in refs):
-                card["missing"].append(guid)
-                continue
+            if not for_install:
+                for ref in refs:
+                    valid = resource_index._property_valid(ref)
+                    ref["propertyState"] = "unknown" if valid is None else "verified" if valid else "conflict"
+                invalid = sum(r["propertyState"] == "conflict" for r in refs)
+                if invalid:
+                    mismatched += invalid
+                    card["missing"].append(guid)
+                    continue
             candidates = []
             for mod in mods[guid]:
                 games = {resource_index.game_code(g) for g in mod["games"]}
                 if games and card["targetGame"] and card["targetGame"] not in games:
                     continue
-                if all(mod["_items"].get((r["category"], r["slot"])) is not None for r in refs):
+                if for_install or all(mod["_items"].get((r["category"], r["slot"])) is not None for r in refs):
                     candidates.append(mod)
             if not candidates:
                 card["missing"].append(guid)
@@ -624,10 +694,14 @@ def _link_resources(files, game, stiletto_version, issues, *, for_install=False)
                 link = {"card": card["path"], "source": card["source"], "game": card["targetGame"],
                         "references": len(refs), "conflict": conflict, "ordinals": [r["ordinal"] for r in refs]}
                 mod["referencedBy"].append(link)
-                if card["target"] and not conflict:
+                if for_install and card.get("selected") is False:
+                    # 保留引用关系，避免把仅供未勾选卡使用的 Mod 当作独立包自动安装。
+                    link["selected"] = False
+                    continue
+                if txts and card["target"] and not conflict:
                     for ref in refs:
-                        if ref["category"] == 112 and ref["propertyState"] == "verified":
-                            name = mod["_items"][112, ref["slot"]]
+                        if ref["category"] == 112 and resource_index._property_valid(ref):
+                            name = mod["_items"].get((112, ref["slot"]))
                             if name:
                                 heel = dict(link, guid=guid, slot=ref["slot"])
                                 if heel not in shoes[name + ".txt"]:
@@ -644,27 +718,24 @@ def _link_resources(files, game, stiletto_version, issues, *, for_install=False)
         if mismatched:
             card["reason"] += f"，{mismatched}条物品属性与类别不匹配"
     for guid, packages in mods.items():
-        selected = [m for m in packages if any(r["game"] and (not game or game == r["game"]) for r in m["referencedBy"])]
+        selected = [m for m in packages if any(r["game"] and (not game or game == r["game"])
+                                               and r.get("selected", True) for r in m["referencedBy"])]
         conflict = len({m["sha256"] for m in selected}) > 1
         if conflict:
             conflicts.add(guid)
             issues.append(f"检测到GUID重复：{guid}，请手动核对并处理冲突")
         for mod in packages:
-            mod.pop("_items")
             if mod in selected:
                 if conflict:
                     mod["reason"] = "检测到模组GUID重复且数据存在差异，请检查"
                 else:
-                    mod.update(target="mods/KKTools", reason=f"已匹配 {len(mod['referencedBy'])} 张卡的物品引用")
+                    kind = " Mod " if for_install else "物品"
+                    mod.update(target="mods/KKTools", reason=f"已匹配 {len(mod['referencedBy'])} 张卡的{kind}引用")
             else:
                 target = f" {game} " if game else ""
                 mod["reason"] = f"本批未匹配到引用该 zipmod 的{target}角色卡或服装卡"
 
     version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?", stiletto_version)
-    txts = defaultdict(list)
-    for row in files:
-        if row["kind"] == "txt":
-            txts[row["name"]].append(row)
     for name, items in txts.items():
         conflict = len({r["sha256"] for r in items}) > 1
         for row in items:
@@ -673,6 +744,7 @@ def _link_resources(files, game, stiletto_version, issues, *, for_install=False)
                 continue
             row.update(stiletto=True, referencedBy=shoes[name])
             if conflict:
+                row["installConflict"] = True
                 row["reason"] = "鞋名相同但配置不同，禁止改名或覆盖"
             elif any(link["guid"] in conflicts for link in shoes[name]):
                 row["reason"] = "鞋子所属的 Mod 存在版本冲突，无法确定适用的高跟鞋配置"
@@ -702,12 +774,19 @@ def _scan_distributions(root, game, progress, cancel_event, on_character=None):
             progress(i, len(sources), f"只读检查 {source.name}")
         try:
             if paths is None:
-                with _unpack(source, root, cancel_event) as members:
+                encoding_warnings = set()
+                with _unpack(source, root, cancel_event, encoding_warnings=encoding_warnings) as members:
                     rows = _group(source, members, game, cancel_event, on_character)
+                    for row in rows:
+                        if row["path"] in encoding_warnings:
+                            row["encodingWarning"] = True
             else:
                 rows = _group(source, [(p.relative_to(source).as_posix(), p) for p in paths], game, cancel_event, on_character)
-        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError, zlib.error, lzma.LZMAError) as exc:
-            issues.append(f"{source}：{exc}")
+        except ZIP_READ_ERRORS as exc:
+            cause = resource_index.read_error(exc)
+            if paths is None:
+                cause = f"已跳过整个压缩包，{cause}"
+            issues.append(f"{source}：{cause}")
             continue
         if rows:
             files.extend(rows)
@@ -728,7 +807,10 @@ def inventory_distributions(root: Path, game: str, progress=None, cancel_event=N
 def _summarize(files, issues, groups):
     unique = {}
     for row in files:
-        row["duplicate"] = row["sha256"] in unique
-        unique[row["sha256"]] = row["bytes"]
+        # 无效和未匹配的 Mod 也不得将带元组键的临时物品表带入 JSON。
+        row.pop("_items", None)
+        key = row["sha256"] or (row["source"], row["path"])
+        row["duplicate"] = key in unique
+        unique[key] = row["bytes"]
     return {"files": files, "issues": issues, "groups": groups, "counts": dict(Counter(r["kind"] for r in files)),
             "totalBytes": sum(r["bytes"] for r in files), "uniqueBytes": sum(unique.values())}

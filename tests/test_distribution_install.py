@@ -51,8 +51,7 @@ def test_card_mod_counts_include_both_game_paths_and_keep_repository_separate(ga
     card(incoming / 'card.png', [record(g, outfit=i) for i, g in enumerate(guids)], thumbnail=_png())
     plan = install.preview(incoming, 'KK')
     row, = plan['files']
-    assert row['modSummary'] == dict(total=6, installing=0, installed=2, repository=['offline'],
-                                     blocked=0, unmatchedItems=[])
+    assert row['modSummary'] == dict(total=6, installing=0, installed=2, repository=['offline'], blocked=0)
     assert row['missing'] == ['missing', 'wrong-game', 'another']
     assert '本批配布包' not in row['reason']
     (extra / 'missing.zipmod').write_bytes(_package('missing'))
@@ -93,14 +92,47 @@ def test_unresolved_mod_conflict_is_not_a_missing_guid(game):
     assert row['modSummary']['installing'] == 0 and not row['missing']
 
 
-def test_planned_mod_with_unverified_slot_does_not_count_as_missing(game):
+@pytest.mark.parametrize('prop', ['ChaFileClothes.ClothesShoesOuter', 'ChaFileClothes.ClothesTop'])
+def test_install_matches_guid_before_and_after_reuse_without_item_judgments(game, prop):
+    incoming, root, _ = game
+    (incoming / 'card.png').write_bytes(_coordinate(prop=prop))
+    mod = _package('shoes')
+    (incoming / 'different-slots.zipmod').write_bytes(mod)
+    for reused in (False, True):
+        if reused:
+            (root / 'mods').mkdir()
+            (root / 'mods/existing.zipmod').write_bytes(mod)
+        plan = install.preview(incoming, 'KK')
+        row, package = plan['files']
+        assert not row['missing'] and not row['conflicts']
+        assert row['modSummary'] == dict(total=1, installing=int(not reused), installed=int(reused),
+                                         repository=[], blocked=0)
+        assert 'propertyState' not in row['refs'][0]
+        assert package['referencedBy'][0]['card'] == 'card.png'
+
+
+def test_dual_only_routes_mod_to_referencing_game_even_when_slots_differ(game):
+    from test_resource_index import card, record
+
+    incoming, _, cfg = game
+    Path(cfg['kks_game_dir']).mkdir()
+    card(incoming / 'card.png', [record('top')], thumbnail=_png())
+    (incoming / 'top.zipmod').write_bytes(_package('top', game=''))
+    plan = install.preview(incoming, 'BOTH')
+    assert [(row['installGame'], row['action']) for row in plan['files'] if row['kind'] == 'mod'] == [('KK', 'copy')]
+
+
+@pytest.mark.parametrize('bad_slot', [False, True])
+def test_guid_match_alone_does_not_authorize_shoe_configuration(game, monkeypatch, bad_slot):
     incoming, _, _ = game
-    (incoming / 'card.png').write_bytes(_coordinate())
-    (incoming / 'different-slots.zipmod').write_bytes(_package('shoes'))
-    plan = install.preview(incoming, 'KK')
-    row = next(r for r in plan['files'] if r['kind'] == 'coordinate')
-    assert not row['missing'] and row['modSummary']['installing'] == 1
-    assert row['modSummary']['unmatchedItems'] == ['shoes']
+    monkeypatch.setattr(install, 'inspect_stiletto', lambda _: {'version': '2.4.0', 'status': 'ok'})
+    data = _coordinate() if bad_slot else _coordinate(prop='ChaFileClothes.ClothesTop')
+    (incoming / 'card.png').write_bytes(data)
+    (incoming / 'shoes.zipmod').write_bytes(_package('shoes') if bad_slot else _mod())
+    (incoming / 'A (B).txt').write_text('angleAnkle=2\nangleLeg=1\nheight=0.1')
+    rows = {r['kind']: r for r in install.preview(incoming, 'KK')['files']}
+    assert rows['mod']['action'] == 'copy' and rows['mod']['referencedBy']
+    assert rows['txt']['action'] == 'skip' and not rows['txt'].get('stiletto')
 
 
 def test_directory_installs_intact_cards_and_preserves_occupied_names(game):
@@ -180,6 +212,81 @@ def test_shader_package_requires_a_matching_game_and_asset(game):
     assert copy['action'] == 'copy' and copy['shaders'] == ['Example']
 
 
+@pytest.mark.parametrize('target', ['KK', 'KKS', 'BOTH'])
+def test_incomplete_kks_shader_cannot_replace_existing_kk_package(game, target):
+    incoming, root, cfg = game
+    other = Path(cfg['kks_game_dir'])
+    other.mkdir()
+    dest = root / 'mods/KKTools/light.zipmod'
+    dest.parent.mkdir(parents=True)
+    xml = ('<manifest><guid>light</guid><KK_MaterialEditor>'
+           '<Shader Name="Light" AssetBundle="a.unity3d" /></KK_MaterialEditor></manifest>')
+    original = _zip({'manifest.xml': xml, 'abdata/a.unity3d': b'good'})
+    dest.write_bytes(original)
+    (incoming / dest.name).write_bytes(_zip({'manifest.xml': xml.replace('KK_', 'KKS_')}))
+    plan = install.preview(incoming, target, overwrite='silent')
+    assert plan['installCount'] == plan['overwriteCount'] == 0
+    assert all(r['action'] == 'skip' and '着色器' in r['installReason'] for r in plan['files'])
+    assert install.apply(incoming, target, plan['planHash'], overwrite='silent')['copied'] == 0
+    assert dest.read_bytes() == original and not (root / '.kktools-backups').exists()
+    assert not list(other.iterdir())
+
+
+def test_partial_shader_manifest_rejects_only_the_incomplete_game(game):
+    incoming, _, cfg = game
+    Path(cfg['kks_game_dir']).mkdir()
+    xml = ('<manifest><guid>light</guid>'
+           '<MaterialEditor><Shader Name="Common" AssetBundle="a.unity3d" /></MaterialEditor>'
+           '<KKS_MaterialEditor><Shader Name="Sun" AssetBundle="missing.unity3d" /></KKS_MaterialEditor>'
+           '</manifest>')
+    (incoming / 'light.zipmod').write_bytes(_zip({'manifest.xml': xml, 'abdata/a.unity3d': b'good'}))
+    assert install.preview(incoming, 'KK')['installCount'] == 1
+    row, = install.preview(incoming, 'KKS')['files']
+    assert row['action'] == 'skip' and '缺少' in row['installReason']
+
+
+@pytest.mark.parametrize('source_conflict', [False, True])
+def test_dual_conflict_keeps_evidence_and_prevents_all_writes(game, monkeypatch, source_conflict):
+    incoming, root, cfg = game
+    other = Path(cfg['kks_game_dir'])
+    other.mkdir()
+    old = incoming / 'old.zipmod' if source_conflict else root / 'mods/manual/old.zipmod'
+    old.parent.mkdir(parents=True, exist_ok=True)
+    original = _package('common', game='', version=b'old')
+    old.write_bytes(original)
+    (incoming / 'new.zipmod').write_bytes(_package('common', game='', version=b'new'))
+    (incoming / 'unrelated.png').write_bytes(_coordinate())
+    plan = install.preview(incoming, 'BOTH')
+    assert plan['installBlocked'] and plan['installCount'] > 0
+    conflicts = [r for r in plan['files'] if r.get('installConflict')]
+    assert {r['installGame'] for r in conflicts} == ({'KK', 'KKS'} if source_conflict else {'KK'})
+    assert all(r['action'] == 'skip' and 'common' in r['installReason'] for r in conflicts)
+    assert not install.preview(incoming, 'KK')['installBlocked']
+    monkeypatch.setattr(install, '_stage', lambda *args: pytest.fail('不能暂存任何目标'))
+    with pytest.raises(ValueError, match='冲突'):
+        install.apply(incoming, 'BOTH', plan['planHash'])
+    assert not list(other.iterdir()) and old.read_bytes() == original
+    assert not (root / 'UserData').exists()
+
+
+def test_dual_conflicting_heel_config_blocks_both_targets(game, monkeypatch):
+    incoming, root, cfg = game
+    Path(cfg['kks_game_dir']).mkdir()
+    monkeypatch.setattr(install, 'inspect_stiletto', lambda _: {'version': '2.4.0', 'status': 'ok'})
+    config = root / 'BepInEx/config/Stiletto/Heels/A (B).txt'
+    config.parent.mkdir(parents=True)
+    config.write_text('manual')
+    (incoming / 'clothes.png').write_bytes(_coordinate())
+    (incoming / 'shoes.zipmod').write_bytes(_mod())
+    (incoming / config.name).write_text('angleAnkle=2\nangleLeg=1\nheight=0.1')
+    plan = install.preview(incoming, 'BOTH')
+    assert plan['installBlocked']
+    assert [(r['installGame'], r['path']) for r in plan['files'] if r.get('installConflict')] == [('KK', config.name)]
+    with pytest.raises(ValueError, match='冲突'):
+        install.apply(incoming, 'BOTH', plan['planHash'])
+    assert config.read_text() == 'manual' and not list(Path(cfg['kks_game_dir']).iterdir())
+
+
 def test_standalone_mod_conflicts_duplicates_and_unsafe_content(game):
     incoming, root, _ = game
     manual = root / 'mods/manual'
@@ -243,11 +350,14 @@ def test_shared_coordinate_with_bad_uar_is_warned_and_explicit_game_respected(ga
     (incoming / 'truncated.png').write_bytes(_coordinate()[:-3])
     plan = install.preview(incoming, 'KK')
     rows = {r['path']: r for r in plan['files']}
-    assert rows['warn.png']['errors'] and rows['warn.png']['action'] == 'copy'
+    assert rows['warn.png']['errors'] and rows['warn.png']['action'] == 'optional'
     assert rows['kks.png']['game'] == 'KKS' and rows['kks.png']['action'] == 'skip'
     assert rows['truncated.png']['action'] == 'skip'
-    assert rows['truncated.png']['installReason'] == '错误：卡片数据异常'
-    assert install.apply(incoming, 'KK', plan['planHash'])['copied'] == 1
+    assert rows['truncated.png']['installReason'] == '错误：卡片数据异常，' + rows['truncated.png']['errors'][-1]
+    assert not plan['installCount']
+    choices = {rows['warn.png']['choiceId']: True}
+    approved = install.preview(incoming, 'KK', choices=choices)
+    assert install.apply(incoming, 'KK', approved['planHash'], choices=choices)['copied'] == 1
     assert (root / 'UserData/coordinate/warn.png').read_bytes() == damaged
 
 
@@ -263,10 +373,13 @@ def test_malformed_uar_list_is_a_warning_but_other_broken_extensions_still_block
     plan = install.preview(incoming, 'KK')
     rows = {row['path']: row for row in plan['files']}
     assert rows['warning.png']['errors'] == ['依赖解析失败：UAR引用列表格式异常']
-    assert rows['warning.png']['action'] == 'copy'
+    assert rows['warning.png']['action'] == 'optional'
     assert rows['broken.png']['action'] == 'skip'
     assert len(rows['broken.png']['errors']) == 2
-    assert install.apply(incoming, 'KK', plan['planHash'])['copied'] == 1
+    assert not plan['installCount']
+    choices = {rows['warning.png']['choiceId']: True}
+    approved = install.preview(incoming, 'KK', choices=choices)
+    assert install.apply(incoming, 'KK', approved['planHash'], choices=choices)['copied'] == 1
     assert (root / 'UserData/coordinate/warning.png').read_bytes() == warning
 
 

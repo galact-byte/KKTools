@@ -84,15 +84,23 @@ def test_dual_originals_and_optional_copy_do_not_mix_destinations(tmp_path, root
         assert (folder / 'UserData/studio/scene/scene.png').is_file()
 
 
-def test_uar_list_warning_does_not_disable_conversion(tmp_path, roots):
+def test_conversion_does_not_authorize_installing_a_card_with_bad_uar(tmp_path, roots):
     card = kk_card.KoikatuCard.from_bytes(_make_full_kk_card())
     card.set_block_dict('KKEx', {'com.bepis.sideloader.universalautoresolver': [1, {'info': {}}]})
     path = tmp_path / 'warn.png'
     path.write_bytes(card.to_bytes())
     row, = install.preview(path, 'KKS')['files']
     assert row['errors'] == ['依赖解析失败：UAR引用列表格式异常']
-    converted, = install.preview(path, 'KKS', conversions=[row['conversionId']])['files']
-    assert converted['action'] == 'copy' and converted['convertedFrom'] == 'KK'
+    selected = [row['conversionId']]
+    converted, = install.preview(path, 'KKS', conversions=selected)['files']
+    assert converted['action'] == 'optional' and converted['convertedFrom'] == 'KK'
+    assert converted['notRecommended'] and not converted['selected']
+    choices = {converted['choiceId']: True}
+    approved = install.preview(path, 'KKS', conversions=selected, choices=choices)
+    assert approved['files'][0]['action'] == 'copy'
+    assert install.apply(path, 'KKS', approved['planHash'], conversions=selected, choices=choices)['copied'] == 1
+    dest = roots['KKS'] / 'UserData/chara/female/warn-KKTools自动转换.png'
+    assert kk_card.KoikatuCard.load(dest).blocks['KKEx'] == card.blocks['KKEx']
 
 
 def test_converted_reference_rechecks_mod_eligibility_for_destination(tmp_path, roots):

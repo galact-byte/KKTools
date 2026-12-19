@@ -178,7 +178,7 @@ def test_zip_rejects_ambiguous_paths_before_staging(tmp_path, unsafe):
     path = tmp_path / "bad.zip"
     path.write_bytes(_zip({"normal.png": _png(), unsafe: b"!"}))
     report = dist.inventory_distributions(path, "")
-    assert report["issues"] == [f"{path}：解压错误：压缩包含非法路径"] and not report["files"]
+    assert report["issues"] == [f"{path}：已跳过整个压缩包，解压错误：压缩包含非法路径"] and not report["files"]
     assert list(tmp_path.iterdir()) == [path]
 
 
@@ -258,13 +258,17 @@ def test_seven_only_extracts_supported_regular_members(tmp_path, monkeypatch):
     listing += "Path = a0.txt\nSize = 2\n\nPath = file.lnk\nSize = 2\n\nPath = normal.txt\nSize = 2\n\n"
     calls = []
 
-    def seven(path, member, dest, limit, event):
+    def seven(path, member, dest, limit, event, *, test=False):
+        if test:
+            assert dest is None and member is None
+            calls.append("test archive")
+            return 0
         calls.append(member)
         return dest.write(listing.encode() if member is None else b"ok")
 
     monkeypatch.setattr(dist, "_seven", seven)
     report = dist.inventory_distributions(archive, "KK")
-    assert calls == [None, "normal.txt"]
+    assert calls == [None, "test archive", "normal.txt"]
     assert [r["path"] for r in report["files"]] == ["normal.txt"]
     assert not report["issues"]
 

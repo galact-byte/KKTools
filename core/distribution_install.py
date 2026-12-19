@@ -17,11 +17,13 @@ from pathlib import Path
 from core import card_convert, distributions, kk_card, resource_index, settings, write_guard
 from core.inventory import additional_dirs, check_cancel, digest_file, fingerprint, inspect_stiletto, linked, overlaps, walk
 from core.mod_index import MOD_SUFFIXES, read_manifest_with_games
+from core.mod_versions import select_latest, version_key, warn_removed_items
 
 
 _INSTALL = threading.Lock()
 _WRITES = ('copy', 'overwrite')
 _BACKUPS = '.kktools-backups'
+_UAR_WARNING = 'UAR数据存在问题，可能会导致游戏崩溃，请谨慎安装。'
 _CONVERT_SUFFIX = '-KKTools自动转换'
 _FOLDERS = {
     'character': ('UserData/chara/female', 'UserData/chara/male'),
@@ -59,13 +61,13 @@ def _id(path):
 
 
 def _mod_eligible(row, game):
-    if row.get('error') or not row.get('guid'):
+    if row.get('error') or not row.get('guid') or row.get('supersededBy'):
         return False
     games = {resource_index.game_code(s) for s in row['games']}
     if games and game not in games:
         return False
     links = row['referencedBy']
-    return not links or any(ref['game'] == game for ref in links)
+    return not links or any(ref['game'] == game and ref.get('selected', True) for ref in links)
 
 
 def _mod_files(root, source, event):
@@ -129,7 +131,7 @@ def _repository_guids(wanted, game, visible_files, event):
 
 
 def _card_dependencies(cards, copies, installed, conflicts, game, mod_files, event):
-    """每张卡按 GUID 去重，按最终动作归类。物品和属性问题单列，不冒充缺包。"""
+    """每张卡按 GUID 去重，按目标游戏现场和最终安装动作归类。"""
     writing = {r['guid'] for r in copies if r['kind'] == 'mod'}
     wanted = {ref['guid'] for card in cards for ref in card['refs']}
     warehouse = _repository_guids(wanted - writing - installed - conflicts.keys(), game, mod_files, event)
@@ -140,9 +142,6 @@ def _card_dependencies(cards, copies, installed, conflicts, game, mod_files, eve
         present = (guids.keys() & installed) - pending
         blocked = guids.keys() & conflicts.keys()
         issues = set(card['conflicts']) | blocked
-        # 物品表未命中不等于 GUID 缺失，属性冲突已另行计数。
-        mismatches = {r['guid'] for r in card['refs'] if r['propertyState'] == 'conflict'}
-        unmatched = (set(card['missing']) & pending) - mismatches
         unresolved = guids.keys() - pending - present - warehouse - blocked
         card['missing'] = [g for g in guids if g in unresolved]
         card['conflicts'] = [g for g in guids if g in issues]
@@ -150,7 +149,6 @@ def _card_dependencies(cards, copies, installed, conflicts, game, mod_files, eve
             'total': len(guids), 'installing': len(pending), 'installed': len(present),
             'repository': [g for g in guids if g in warehouse],
             'blocked': len(blocked - present - pending),
-            'unmatchedItems': [g for g in guids if g in unmatched],
         }
 
 
@@ -172,40 +170,37 @@ def _backup_parent(root, protected):
     return parent
 
 
-def _replacement(dest, row, game, protected, event):
-    """只接纳同名、同类、单一链接的旧文件，返回预览时的身份和内容摘要。"""
+def _replaceable(dest, protected):
+    """仅允许替换受管位置内的普通单链接文件。"""
     if _plain(dest).name != dest.name or not dest.is_file() or dest.stat().st_nlink != 1:
-        return None
+        return False
     if any(dest.is_relative_to(folder) for folder in protected):
-        return None
+        return False
     write_guard.ensure_writable(dest)
+    return True
+
+
+def _replacement(dest, row, game, protected, event):
+    """核验同位置的同类卡片或 Stiletto 配置。"""
+    if not _replaceable(dest, protected):
+        return None
     stamp = fingerprint(dest)
-    if row['kind'] == 'mod':
-        matches = distributions._group(dest.parent, [(dest.name, dest)], game, event)
-        if not matches:
-            return None
-        old, = matches
-    else:
-        old = distributions._inspect(dest.parent, dest.name, dest, game, event)
+    existing = distributions._group(dest.parent, [(dest.name, dest)], game, event)
     if stamp != fingerprint(dest):
         raise ValueError('安装目标已变化，请重新预览')
+    if not existing:
+        return None
+    old, = existing
     if (old['kind'] != row['kind'] or old['sha256'] == row['sha256']
             or 'broken' in (old.get('state'), row.get('state'))):
         return None
-    if row['kind'] == 'mod':
-        if old['guid'] != row['guid'] or not _mod_eligible(old, game):
-            return None
-    elif row['kind'] == 'txt':
-        if not distributions._shoe_parameters(dest):
+    if row['kind'] == 'txt':
+        if not old['_shoe']:
             return None
     elif old['game'] != game or row['game'] != game or old['target'] != row['target']:
         # 目标目录可来自用户选择，不能据此认定两张卡的原始游戏相同。
         return None
     return stamp, old['sha256']
-
-
-def _damaged(row):
-    return row.get('state') == 'broken' and not row.get('uarOnlyFailure', False)
 
 
 def _filename(row):
@@ -218,14 +213,21 @@ def _filename(row):
 def _route(row, game, conflicts):
     kind = row['kind']
     folder = row['target']
+    if row.get('fileError'):
+        return '', row['fileError']
     if kind == 'mod':
+        if row.get('supersededBy'):
+            return '', f"同 GUID 已选择较新版本 {row['supersededBy']}"
         if not _mod_eligible(row, game):
             if row.get('error'):
                 return '', row['error']
             if row['games'] and game not in {resource_index.game_code(g) for g in row['games']}:
                 return '', f"指定的目标游戏为 {'、'.join(row['games'])}，未匹配所选 {game}"
+            if any(r['game'] == game and r.get('selected') is False for r in row['referencedBy']):
+                return '', '仅未勾选的卡片引用该 Mod'
             return '', f'未找到适用于所选 {game} 的卡片引用'
         if row['guid'] in conflicts:
+            row['installConflict'] = True
             return '', conflicts[row['guid']]
         if not row['referencedBy']:
             row['reason'] = (f"独立 Mod，清单适用于 {'、'.join(row['games'])}" if row['games']
@@ -238,8 +240,6 @@ def _route(row, game, conflicts):
             return '', '所需 Mod 版本冲突'
     elif row.get('targetGame') != game:
         return '', row['reason']
-    elif _damaged(row):
-        return '', '错误：卡片数据异常'
     if folder not in _FOLDERS.get(kind, ()):
         return '', row['reason']
     name = _filename(row)
@@ -303,7 +303,7 @@ def _converted_bytes(raw: bytes, game: str) -> bytes:
 
 
 def _prepare_conversion(row, member, roots, selected):
-    if (row['game'] not in ('KK', 'KKS') or row['sex'] is None or _damaged(row)
+    if (row['game'] not in ('KK', 'KKS') or row['sex'] is None or row.get('fileError')
             or Path(row['path']).suffix.lower() != '.png'):
         return
     target = 'KKS' if row['game'] == 'KK' else 'KK'
@@ -328,7 +328,20 @@ def _prepare_conversion(row, member, roots, selected):
                              bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
-def _target_rows(originals, game, dual):
+def _uar_choice(row, root, choices):
+    """风险卡只允许对本次核对的文件和目标逐项勾选，转换选择不能代替安装授权。"""
+    if row.get('uarState') not in ('broken', 'unreadable') or row.get('fileError') or not row['target']:
+        return
+    if not _filename(row).lower().endswith('.png'):
+        return
+    identity = ['uar', row['source'], row['path'], row['sha256'], row.get('originalSha256'),
+                row['installGame'], str(root), row['uarState']]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    row.update(notRecommended=True, installWarning=_UAR_WARNING,
+               choiceId=key, choiceLabel='仍安装此卡', selected=choices.get(key, False))
+
+
+def _target_rows(originals, game, dual, root, choices):
     # 共享只读的物品表，引用、冲突和去向则分别按游戏计算。
     for original in originals:
         row = dict(original, installGame=game)
@@ -342,22 +355,95 @@ def _target_rows(originals, game, dual):
                     row.pop('conversionTarget')
             row['refs'] = [dict(ref) for ref in row['refs']]
             distributions._assign_card_target(row, game)
+            _uar_choice(row, root, choices)
             if row.get('convertedFrom'):
                 row['reason'] = f"已预览 {row['convertedFrom']} → {game} 自动转换副本，" + row['reason']
         elif row['kind'] == 'mod':
             row['referencedBy'] = []
             distributions._assign_shaders(row, game)
             row.pop('shaderGames', None)
+            row.pop('incompleteShaderGames', None)
             row.pop('shaderOnly', None)
         yield row
 
 
-def _target_plan(source, game, root, report, inputs, event, overwrite):
+def _mod_choice(row, choices, affected, earlier, dest=None):
+    # 来源、旧版或受影响卡片变化时重新判断默认值。路径不从前端接收。
+    losses = [(c['sha256'], c['removedItems'][row['guid']]) for c in affected]
+    identity = [row['installGame'], row['source'], row['path'], row['sha256'], str(dest),
+                [old['sha256'] for old in earlier], losses]
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    label = '升级此 Mod' if dest else '安装新版 Mod'
+    row.update(choiceId=key, choiceLabel=label, selected=choices.get(key, not affected))
+    if affected:
+        row['notRecommended'] = True
+
+
+def _mod_decisions(root, game, candidates, visible, cards, older, choices, overwrite, protected, event):
+    """仅升级在受管目录中唯一、可复核的旧件，保留其安装路径。"""
+    conflicts, previous = {}, {}
+    for guid, rows in candidates.items():
+        check_cancel(event)
+        row = rows[0]
+        if len({r['sha256'] for r in rows}) > 1:
+            conflicts[guid] = f'配布包中 GUID 为 {guid} 的 Mod 内容不同，跳过所有冲突版本'
+            continue
+        existing = visible[guid]
+        earlier = older.get(guid, [])
+        if not existing or set(existing.values()) == {row['sha256']}:
+            affected = warn_removed_items(cards, earlier, row)
+            if affected and not existing:
+                _mod_choice(row, choices, affected, earlier)
+            continue
+
+        # 不能从多个物理位置中任选一个覆盖，也不能把手装文件移走。
+        conflicts[guid] = f'游戏已有 GUID 为 {guid} 的 Mod，内容不同，保留现有版本'
+        if len(existing) != 1:
+            continue
+        dest, digest = next(iter(existing.items()))
+        # 手装或额外目录中已有的较新版也能复用。先只读比对，确需升级时再核验写入权限。
+        stamp = fingerprint(_plain(dest))
+        matches = distributions._group(dest.parent, [(dest.name, dest)], game, event)
+        if not matches:
+            continue
+        old, = matches
+        if stamp != fingerprint(dest) or old['sha256'] != digest:
+            raise ValueError('已有 Mod 发生变化，请重新预览')
+        if old['kind'] != 'mod' or old['guid'] != guid or not _mod_eligible(old, game):
+            continue
+        current, incoming = version_key(old['version']), version_key(row['version'])
+        if current is not None and incoming is not None and current > incoming:
+            # 已安装版更新，任何覆盖模式都不得降级。
+            for item in rows:
+                item['supersededBy'] = old['version']
+            warn_removed_items(cards, [*earlier, row], old)
+            del conflicts[guid]
+            continue
+        if dest.parent != root / _FOLDERS['mod'][0] or not _replaceable(dest, protected):
+            continue
+        if current is not None and incoming is not None and incoming > current:
+            row['upgradeFrom'] = old['version']
+            row['versionWarnings'] = [
+                f"mod{guid}需要升级为{row['version']}版本，请检查其他卡片的兼容性"
+            ]
+            affected = warn_removed_items(cards, [*earlier, old], row)
+            _mod_choice(row, choices, affected, [*earlier, old], dest)
+        elif not (overwrite != 'keep' and len(rows) == 1 and not old['version']
+                  and not row['version'] and dest == dest.parent / _filename(row)):
+            # 无版本旧包仍允许原有的显式同名覆盖，但绝不推断新旧。
+            continue
+        del conflicts[guid]
+        row['replacementPath'] = str(dest)
+        if row.get('selected', True):
+            previous[dest] = stamp, digest
+    return conflicts, previous
+
+
+def _target_plan(source, game, root, report, inputs, event, overwrite, older, choices):
     files = report['files']
     candidates = defaultdict(list)
     incoming = defaultdict(set)
     names = Counter()
-    protected = _protected(root, game) if overwrite != 'keep' else []
     sizes = {row['bytes'] for row in files if row['kind'] in ('character', 'coordinate', 'scene')}
     for row in files:
         folder = _FOLDERS['mod'][0] if row['kind'] == 'mod' else row['target']
@@ -365,32 +451,35 @@ def _target_plan(source, game, root, report, inputs, event, overwrite):
         incoming[folder].add(row['sha256'])
         if row['kind'] == 'mod' and _mod_eligible(row, game):
             candidates[row['guid']].append(row)
-    cards = [r for r in files if r['kind'] in ('character', 'coordinate') and r['targetGame'] == game]
+    cards = [r for r in files if r['kind'] in ('character', 'coordinate') and r['targetGame'] == game
+             and not r.get('fileError')]
     mod_files = _mod_files(root, source, event) if candidates or any(r['refs'] for r in cards) else None
     visible, installed = _visible_mods(mod_files or {}, candidates, game, event)
-    conflicts, previous = {}, {}
+    protected = _protected(root, game) if visible or overwrite != 'keep' else []
+    active_cards = [r for r in cards if r.get('selected', True)]
+    conflicts, previous = _mod_decisions(
+        root, game, candidates, visible, active_cards, older, choices, overwrite, protected, event)
+    excluded = set()
     for guid, rows in candidates.items():
-        hashes = {r['sha256'] for r in rows}
-        if len(hashes) > 1:
-            conflicts[guid] = f'配布包中 GUID 为 {guid} 的 Mod 内容不同，跳过所有冲突版本'
-        elif set(visible[guid].values()) - hashes:
-            # 同一 GUID 即使内容相同，在两个安装位置出现也不能任选一个覆盖。
-            subdir = _FOLDERS['mod'][0]
-            name = Path(rows[0]['path']).name
-            dest = root / subdir / name
-            if (overwrite != 'keep' and len(rows) == len(visible[guid]) == 1
-                    and names[subdir, name.casefold()] == 1 and dest in visible[guid]):
-                old = _replacement(dest, rows[0], game, protected, event)
-                if old and old[1] == visible[guid][dest]:
-                    previous[dest] = old
-                    continue
-            conflicts[guid] = f'游戏已有 GUID 为 {guid} 的 Mod，内容不同，保留现有版本'
+        if rows[0].get('selected') is False or rows[0].get('supersededBy'):
+            excluded.add(guid)
+    for row in files:
+        row.pop('_items', None)
     folders, reserved, occupied = {}, {}, {}
     # 同批有相同内容或文件名时先为原生卡保留位置，清单仍按来源顺序展示。
     for row in sorted(files, key=lambda item: bool(item.get('convertedFrom'))):
         check_cancel(event)
         subdir, name = _route(row, game, conflicts)
         row.update(action='skip', destination='', installReason=name, target=subdir)
+        if row.get('selected') is False:
+            row.update(action='optional', installReason='未勾选，保留当前安装状态')
+            continue
+        if row['kind'] == 'mod' and row['guid'] in excluded and not row.get('supersededBy') and not row['error']:
+            row['installReason'] = '同一 Mod 未勾选安装'
+            continue
+        if row['kind'] == 'txt' and any(r['guid'] in excluded for r in row.get('referencedBy', [])):
+            row['installReason'] = '未采用配套的 Mod 版本，保留已有鞋跟配置'
+            continue
         if not subdir:
             continue
         folder = _plain(root / subdir)
@@ -401,7 +490,7 @@ def _target_plan(source, game, root, report, inputs, event, overwrite):
         digest = row['sha256']
         key = name.casefold() if row['kind'] == 'txt' else digest
         dest = folders[folder].get(key)
-        preferred = folder / name
+        preferred = Path(row['replacementPath']) if 'replacementPath' in row else folder / name
         slot = str(preferred).casefold()
         if row['kind'] == 'mod':
             dest = next((p for p, d in visible[row['guid']].items() if d == digest), dest)
@@ -409,6 +498,7 @@ def _target_plan(source, game, root, report, inputs, event, overwrite):
             _plain(preferred)
             if slot in reserved:
                 if reserved[slot] != digest:
+                    row['installConflict'] = True
                     row['installReason'] = '同名鞋跟配置冲突'
                     continue
             elif preferred.is_file() and digest_file(preferred, event) == digest:
@@ -427,9 +517,11 @@ def _target_plan(source, game, root, report, inputs, event, overwrite):
             # 其他卡可能因复用这个旧文件而被标为重复，包括尚未处理的条目。
             if old and (row['kind'] == 'txt' or old[1] not in incoming[subdir]):
                 previous[preferred] = old
-        if preferred in previous and slot not in reserved:
+        if (preferred in previous and slot not in reserved
+                and (row['kind'] != 'mod' or 'replacementPath' in row)):
             action, dest = 'overwrite', preferred
         elif row['kind'] == 'txt' and os.path.lexists(preferred):
+            row['installConflict'] = True
             row['installReason'] = '保留已有鞋跟配置，不覆盖或编号'
             continue
         else:
@@ -451,8 +543,8 @@ def _target_plan(source, game, root, report, inputs, event, overwrite):
 def _combined_rows(targets):
     """同一来源的各目标紧邻显示。原卡已有对应游戏时省略另一份跳过提示。"""
     for pair in zip(*(target.report['files'] for target in targets.values()), strict=True):
-        if len(pair) == 1:
-            yield pair[0]
+        if len(pair) == 1 or any(r.get('installConflict') for r in pair):
+            yield from pair
             continue
         if pair[0]['kind'] in ('character', 'coordinate', 'mod') and any(r['action'] != 'skip' for r in pair):
             yield from sorted((r for r in pair if r['action'] != 'skip'), key=lambda r: bool(r.get('convertedFrom')))
@@ -462,12 +554,17 @@ def _combined_rows(targets):
             yield from pair
 
 
-def _plan(path, game, progress, event, overwrite, conversions=None):
+def _plan(path, game, progress, event, overwrite, conversions=None, choices=None):
     check_cancel(event)
     if overwrite not in ('keep', 'ask', 'silent'):
         raise ValueError('请选择有效的覆盖方式')
     if not str(path).strip():
         raise ValueError('请选择配布包')
+    if choices is None:
+        choices = {}
+    if not isinstance(choices, dict) or not all(
+            isinstance(k, str) and len(k) == 64 and type(v) is bool for k, v in choices.items()):
+        raise ValueError('安装选项无效，请重新预览')
     if conversions is None:
         conversions = []
     if (not isinstance(conversions, list) or not all(isinstance(key, str) and len(key) == 64 for key in conversions)
@@ -494,17 +591,22 @@ def _plan(path, game, progress, event, overwrite, conversions=None):
     for g, root in roots.items():
         check_cancel(event)
         plugins[g] = inspect_stiletto(root)
-        files = list(_target_rows(originals, g, dual))
+        files = list(_target_rows(originals, g, dual, root, choices))
+        older = select_latest(r for r in files if r['kind'] == 'mod' and _mod_eligible(r, g))
         notes = []
         distributions._link_resources(files, g, plugins[g]['version'], notes, for_install=True)
         issues.extend(f'{g} · {msg}' if dual else msg for msg in notes)
         report = dict(files=files, stiletto=plugins[g])
-        targets[g] = _target_plan(source, g, root, report, inputs, event, overwrite)
+        targets[g] = _target_plan(source, g, root, report, inputs, event, overwrite, older, choices)
 
     combined = distributions._summarize(list(_combined_rows(targets)), issues, groups)
+    # 保留两边的预览明细供核对。双目标有未解决的冲突时，整批不能提交。
+    combined['installBlocked'] = dual and any(r.get('installConflict') for r in combined['files'])
     combined.update(game=game, targetRoot='' if dual else str(roots[game]),
                     targetRoots={g: str(root) for g, root in roots.items()}, stilettos=plugins,
-                    conversions=sorted(selected), overwriteMode=overwrite)
+                    conversions=sorted(selected), overwriteMode=overwrite,
+                    choices={r['choiceId']: r['selected'] for r in combined['files']
+                             if r.get('choiceId') in choices})
     if not dual:
         combined['stiletto'] = plugins[game]
     for count in ('installCount', 'overwriteCount', 'installBytes'):
@@ -515,9 +617,9 @@ def _plan(path, game, progress, event, overwrite, conversions=None):
     return combined, targets
 
 
-def preview(path, game, progress=None, cancel_event=None, *, overwrite='keep', conversions=None):
+def preview(path, game, progress=None, cancel_event=None, *, overwrite='keep', conversions=None, choices=None):
     """只读预览原卡及选中的跨版本副本，不创建游戏目录。"""
-    return _plan(path, game, progress, cancel_event, overwrite, conversions)[0]
+    return _plan(path, game, progress, cancel_event, overwrite, conversions, choices)[0]
 
 
 def _stage(source, copies, work, progress, event):
@@ -596,9 +698,12 @@ def _mkdirs(root, dest, folders):
 
 def _rollback(created, moved, folders, work, batch):
     # 只撤回本次发布且仍未变化的文件。备份批次中的旧件始终保留。
+    failures = {}
     for index, (path, expected) in enumerate(reversed(created)):
         try:
             if not _matches(path, expected):
+                if os.path.lexists(path):
+                    failures[path] = '文件已变化，保留现场'
                 continue
             if batch is None:
                 path.unlink()
@@ -611,30 +716,36 @@ def _rollback(created, moved, folders, work, batch):
                 withdrawn.unlink()
             else:
                 _publish(withdrawn, path)
-        except (ValueError, OSError):
-            pass
+                failures[path] = '文件已变化，保留现场'
+        except (ValueError, OSError) as exc:
+            failures[path] = f'无法撤回新文件，{exc}'
     for index, (path, backup) in enumerate(reversed(moved)):
         try:
             write_guard.ensure_writable(backup, path)
             if os.path.lexists(path):
+                failures.setdefault(path, '目标已被占用，未恢复原文件')
                 continue
             restored = work / f'restore-{index}.part'
             stamp = fingerprint(backup)
             with backup.open('rb') as src, restored.open('xb') as dst:
                 shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
             if fingerprint(backup) != stamp or digest_file(restored) != digest_file(backup):
-                continue
+                raise ValueError('备份已变化或恢复副本校验失败')
             shutil.copystat(backup, restored)
             write_guard.ensure_writable(restored, path)
             _publish(restored, path)
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError) as exc:
+            failures[path] = f'无法恢复原文件，{exc}'
+    # 非空目录可能含有其他程序写入的文件，只尝试清理本批创建的空目录。
     for folder, identity in reversed(folders):
         try:
             if _id(_plain(folder)) == identity:
                 folder.rmdir()
         except (ValueError, OSError):
             pass
+    return failures
 
 
 def _validate_target(source, game, target, staged, event):
@@ -702,14 +813,20 @@ def _commit(root, staged, previous, game, event):
                 raise ValueError('安装后文件校验失败')
         yield batch
     except Exception as exc:
-        _rollback(created, moved, folders, staged[0][0].parent, batch)
+        failures = _rollback(created, moved, folders, staged[0][0].parent, batch)
+        if not moved and not failures:
+            raise
+        message = str(exc)
+        if failures:
+            message += f'。{game} 回滚未完成，请检查以下文件'
+            message += ''.join(f'\n{path}（{reason}）' for path, reason in failures.items())
         if moved:
-            raise ValueError(f'{exc}。原文件备份保存在 {batch}') from exc
-        raise
+            message += f'\n{game} 原文件备份保存在 {batch}'
+        raise ValueError(message) from exc
 
 
 def _check_space(targets, copies):
-    """同卷暂存目录同时存在，同一卷只计算一次可用空间。"""
+    """同卷按整批累计暂存和回滚空间，不预支撤回新文件可能释放的空间。"""
     required = defaultdict(int)
     roots = {}
     for game, rows in copies.items():
@@ -718,8 +835,12 @@ def _check_space(targets, copies):
         volume = root.stat().st_dev
         roots[volume] = root
         required[volume] += sum(row['bytes'] for row in rows)
-    if any(shutil.disk_usage(roots[volume]).free < size for volume, size in required.items()):
-        raise ValueError('安装目标空间不足')
+        # 原文件同卷移入备份区，回滚时须保留备份并另行复制每个旧文件。
+        required[volume] += sum(stamp[1] for stamp, _ in targets[game].previous.values())
+    for volume, size in required.items():
+        free = shutil.disk_usage(roots[volume]).free
+        if free < size:
+            raise ValueError(f'安装目标空间不足，暂存和回滚共需 {size:,} 字节，当前可用 {free:,} 字节（{roots[volume]}）')
 
 
 def _install_batch(source, plan, targets, copies, progress, event):
@@ -757,15 +878,17 @@ def _install_batch(source, plan, targets, copies, progress, event):
 
 
 def apply(path, game, plan_hash, progress=None, cancel_event=None, *, overwrite='keep', overwrite_confirmed=False,
-          conversions=None):
+          conversions=None, choices=None):
     """仅执行重新生成且与用户已确认哈希一致的计划。"""
     if not plan_hash:
         raise ValueError('请先预览安装清单')
     with _INSTALL:
         write_guard.ensure_stopped()
-        plan, targets = _plan(path, game, progress, cancel_event, overwrite, conversions)
+        plan, targets = _plan(path, game, progress, cancel_event, overwrite, conversions, choices)
         if plan_hash != plan['planHash']:
             raise ValueError('配布包或安装目标已变化，请重新预览')
+        if plan['installBlocked']:
+            raise ValueError('双目标安装存在冲突，请先处理冲突并重新预览')
         overwritten = sum(len(target.previous) for target in targets.values())
         if overwritten and overwrite == 'ask' and overwrite_confirmed is not True:
             raise ValueError('请先确认覆盖已有文件')
@@ -777,6 +900,8 @@ def apply(path, game, plan_hash, progress=None, cancel_event=None, *, overwrite=
                       duplicates=sum(r['action'] == 'duplicate' for r in plan['files']),
                       skipped=sum(r['action'] == 'skip' for r in plan['files']),
                       targetRoot='' if game == 'BOTH' else str(targets[game].root))
+        if unselected := sum(r['action'] == 'optional' for r in plan['files']):
+            result['unselected'] = unselected
         if game == 'BOTH':
             result['targetRoots'] = {key: str(target.root) for key, target in targets.items()}
         if backups:

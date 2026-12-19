@@ -3,7 +3,9 @@ export type DistributionGame = InstallGame | 'BOTH'
 export type DistributionRoots = Partial<Record<InstallGame, string>>
 type StilettoStatus = { status: string; version: string }
 export type OverwriteMode = 'keep' | 'ask' | 'silent'
-export type DistributionAction = 'copy' | 'overwrite' | 'duplicate' | 'skip'
+export type DistributionAction = 'copy' | 'overwrite' | 'optional' | 'duplicate' | 'skip'
+export type DistributionFilter = DistributionAction | 'all' | 'notRecommended'
+export type DistributionChoices = Record<string, boolean>
 
 export interface DistributionFile {
   source: string
@@ -16,6 +18,16 @@ export interface DistributionFile {
   action: DistributionAction
   destination: string
   installReason: string
+  installConflict?: boolean
+  notRecommended?: boolean
+  installWarning?: string
+  choiceId?: string
+  choiceLabel?: string
+  selected?: boolean
+  versionWarnings?: string[]
+  removedItems?: Record<string, number[][]>
+  upgradeFrom?: string
+  encodingWarning?: boolean
   installGame?: InstallGame
   conversionId?: string
   conversionTarget?: InstallGame
@@ -35,7 +47,6 @@ export interface DistributionFile {
     installed: number
     repository: string[]
     blocked: number
-    unmatchedItems: string[]
   }
   textureErrors?: string[]
   textureCounts?: Record<string, number>
@@ -44,7 +55,7 @@ export interface DistributionFile {
   unknownCards?: string[]
   matches?: Array<{ card: string; plugin: string; id: string; match: string }>
   referencedBy?: Array<{ card: string; references: number; slot?: number; guid?: string }>
-  refs?: Array<{ guid: string; property: string; category: number; slot: number; propertyState?: 'verified' | 'unknown' | 'conflict' }>
+  refs?: Array<{ guid: string; property: string; category: number; slot: number }>
 }
 
 export interface DistributionPreview {
@@ -52,10 +63,12 @@ export interface DistributionPreview {
   targetRoot: string
   targetRoots?: DistributionRoots
   conversions?: string[]
+  choices?: DistributionChoices
   planHash: string
   overwriteMode: OverwriteMode
   overwriteCount: number
   installCount: number
+  installBlocked?: boolean
   installBytes: number
   groups: number
   totalBytes: number
@@ -67,11 +80,13 @@ export interface DistributionPreview {
 
 export interface DistributionInstallResult {
   copied: number
+  indexWarning?: string
   overwritten?: number
   backupRoot?: string
   backupRoots?: DistributionRoots
   duplicates: number
   skipped: number
+  unselected?: number
   targetRoot?: string
   targetRoots?: DistributionRoots
 }

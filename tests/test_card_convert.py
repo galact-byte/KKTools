@@ -119,7 +119,8 @@ def _make_full_kk_card(*, with_kkex: bool = True, about: dict | None = None) -> 
         kkex = {
             "com.bepis.sideloader.universalautoresolver": [
                 1,
-                {"info": [msgpack.packb({"ModID": "demo.mod.pack"}, use_bin_type=True)]},
+                {"info": [msgpack.packb({"ModID": "demo.mod.pack", "CategoryNo": 105, "Slot": 1,
+                                         "Property": "outfit0.ChaFileClothes.ClothesTop"}, use_bin_type=True)]},
             ],
             "marco.authordata": [1, {"Authors": msgpack.packb(["MillenniumMaker"], use_bin_type=True)}],
         }

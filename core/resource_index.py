@@ -6,7 +6,7 @@ import io
 import re
 from pathlib import Path
 from typing import Iterator
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import msgpack
 
@@ -18,13 +18,25 @@ _MATERIAL = "com.deathweasel.bepinex.materialeditor"
 _SELECTOR = "com.deathweasel.bepinex.uncensorselector"
 
 
+def read_error(exc: Exception) -> str:
+    """文件名由调用方提供，避免将随机解包路径带入预览和安装清单哈希。"""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    if isinstance(exc, BadZipFile):
+        if str(exc).startswith("Bad CRC-32 for file "):
+            return f"ZIP 成员 CRC 校验失败，{str(exc).removeprefix('Bad CRC-32 for file ')}"
+        if str(exc) == "File is not a zip file":
+            return "ZIP 格式无效或文件不完整"
+    return str(exc) or type(exc).__name__
+
+
 def unpack_extension(value):
     if isinstance(value, bytes):
         value = msgpack.unpackb(value, raw=False, strict_map_key=False)
     if isinstance(value, msgpack.ExtType) and value.code == 99:
         stream = msgpack.Unpacker()
         stream.feed(value.data)
-        size = next(stream)
+        size = next(stream, None)
         if type(size) is not int or not 0 < size <= 16 * 1024**2:
             raise ValueError("KKEx插件中的LZ4数据大小异常")
         data = kk_card._decompress_lz4_block(value.data[stream.tell():], max_output=size)
@@ -93,6 +105,45 @@ def _reference(raw: dict, index: int, versions: dict) -> dict:
             "version": str(versions.get(guid) or "")}
 
 
+def _read_uar(ex: dict, result: dict, versions: dict) -> str:
+    """逐条保留可读引用。UAR 结果独立于其他插件，不能提前决定能否安装。"""
+    errors = result["errors"]
+    keys = [key for key in _UAR_KEYS if key in ex]
+    result["uarKey"] = next((key for key in keys if ex[key] is not None), "")
+    if not keys:
+        errors.append("依赖解析失败：缺少 UAR")
+        return "missing"
+    status = "complete"
+    for key in keys:
+        entry = ex[key]
+        if not isinstance(entry, (tuple, list)) or len(entry) < 2 or not isinstance(entry[1], dict):
+            errors.append(f"{key} 扩展格式异常")
+            status = "broken"
+            continue
+        info = entry[1].get("info")
+        if info is None:
+            errors.append("依赖解析失败：缺少 UAR引用列表")
+            if status != "broken":
+                status = "missingInfo"
+            continue
+        if not isinstance(info, list):
+            errors.append("依赖解析失败：UAR引用列表格式异常")
+            status = "broken"
+            continue
+        if not info and status == "complete":
+            status = "empty"
+        for index, blob in enumerate(info):
+            try:
+                ref = _reference(kk_card.decode_uar_record(blob), index, versions)
+                # 新旧扩展共存时两份都检查，按原有优先级只计一次引用。
+                if key == result["uarKey"]:
+                    result["refs"].append(ref)
+            except Exception as exc:
+                errors.append(f"UAR[{index}] {exc}")
+                status = "broken"
+    return status
+
+
 def _read_resources(ex: dict, result: dict) -> None:
     shaders = unpack_extension(_fields(ex, _MATERIAL).get("MaterialShaderList", [])) or []
     if not isinstance(shaders, list) or any(
@@ -138,9 +189,16 @@ def describe_card(path: Path) -> dict:
             return result
         raw = _card_blocks(data, kind, result)
         if raw is None:
+            result["uarState"] = "missing"
             errors.append("KKEx插件扩展数据缺失")
             return result
-        ex = _extensions(raw)
+        try:
+            ex = _extensions(raw)
+        except (ValueError, TypeError, StopIteration, msgpack.UnpackException, kk_card.KKCardError) as exc:
+            result.update(state="broken", uarState="unreadable")
+            cause = str(exc) or type(exc).__name__
+            errors.append(f"KKEx插件扩展数据解析失败，无法读取 UAR（{cause}）")
+            return result
         authors = unpack_extension(_fields(ex, "marco.authordata").get("Authors", [])) or []
         if not isinstance(authors, list):
             raise ValueError("作者列表格式异常")
@@ -149,29 +207,18 @@ def describe_card(path: Path) -> dict:
         versions = unpack_extension(_fields(ex, "MigrationHelper").get("Info", {})) or {}
         if not isinstance(versions, dict):
             raise ValueError("版本提示格式异常")
-        result["uarKey"] = next((key for key in _UAR_KEYS if ex.get(key) is not None), "")
-        info = _fields(ex, result["uarKey"]).get("info")
-        if info is None:
-            errors.append("依赖解析失败：缺少 UAR引用列表" if result["uarKey"] else "依赖解析失败：缺少 UAR")
-        elif not isinstance(info, list):
-            errors.append("依赖解析失败：UAR引用列表格式异常")
-            result.update(state="broken", uarOnlyFailure=True)
-            return result
-        else:
-            for index, blob in enumerate(info):
-                try:
-                    raw_ref = kk_card.decode_uar_record(blob)
-                    result["refs"].append(_reference(raw_ref, index, versions))
-                except Exception as exc:
-                    errors.append(f"UAR[{index}] {exc}")
-            result["state"] = "broken" if errors else "complete"
-        # 仅 UAR 记录损坏时仍可复制原卡。其他扩展也有问题时沿用原有保护。
+        result["uarState"] = _read_uar(ex, result, versions)
+        if result["uarState"] == "broken":
+            result["state"] = "broken"
+        elif result["uarState"] in ("complete", "empty"):
+            result["state"] = "complete"
+        # 先检查其他关键扩展，避免把同时损坏的插件误判为仅 UAR 异常。
         before_resources = len(errors)
         _read_resources(ex, result)
         if result["state"] == "broken" and len(errors) == before_resources:
             result["uarOnlyFailure"] = True
     except Exception as exc:
-        errors.append(str(exc) or type(exc).__name__)
+        errors.append(read_error(exc))
         result["state"] = "broken"
     return result
 
@@ -198,23 +245,26 @@ def _shader_manifest(root, entries: set[str], result: dict) -> None:
     sections = {"MaterialEditor": ("KK", "KKS"), "KK_MaterialEditor": ("KK",),
                 "KKS_MaterialEditor": ("KKS",)}
     provided = {"KK": set(), "KKS": set()}
+    incomplete = set()
     metadata = set()
     for section in root:
         games = sections.get(section.tag, ())
         for node in ([section] if section.tag == "Shader" else section.findall("Shader")):
             name = node.get("Name", "").strip()
             bundle = node.get("AssetBundle", "").replace("\\", "/").lower()
-            if not name:
-                continue
-            if games and bundle and "abdata/" + bundle in entries:
+            if games and name and bundle and "abdata/" + bundle in entries:
                 for game in games:
                     provided[game].add(name)
             else:
-                metadata.add(name)
+                incomplete.update(games)
+                if name:
+                    metadata.add(name)
     result["shaders"] = sorted(provided["KK"] | provided["KKS"])
     result["shaderMetadata"] = sorted(metadata)
-    if result["shaders"]:
+    # A missing bundle must not turn a game-specific shader package into a generic Mod.
+    if result["shaders"] or incomplete:
         result["shaderGames"] = {game: sorted(names) for game, names in provided.items()}
+        result["incompleteShaderGames"] = sorted(incomplete)
         # The minimal runtime accepts shader bundles and their default textures, never item lists or plugins.
         result["shaderOnly"] = not any(
             path.endswith((".dll", ".exe", ".dl_", ".csv", ".zip", ".zipmod", ".bat", ".ps1", ".cmd"))
@@ -247,7 +297,7 @@ def describe_package(path: Path) -> dict:
                 result[key].append(guid)
         result["migrations"] = [dict(node.attrib) for node in root.findall("./migrationInfo/info")]
     except Exception as exc:
-        result["error"] = str(exc) or type(exc).__name__
+        result["error"] = read_error(exc)
     return result
 
 
@@ -271,8 +321,11 @@ def iter_package_items(path: Path) -> Iterator[dict]:
             except (StopIteration, IndexError, ValueError) as exc:
                 raise ValueError(f"{name} 缺少类别或表头") from exc
             for row in rows:
+                # 分隔行之后仍可能有物品。截断表格会把后面的 Slot 误报为新版缺失。
+                if not row or not any(field.strip() for field in row):
+                    continue
                 if len(row) < 2:
-                    break
+                    raise ValueError(f"{name} 第 {rows.line_num} 行物品信息不完整")
                 fields = dict(zip(header, row))
                 bundle = fields.get("MainAB", "")
                 yield {"category": category, "slot": int(row[0]), "csv": item.filename,

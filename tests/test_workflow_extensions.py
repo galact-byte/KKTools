@@ -74,6 +74,24 @@ def test_batch_failure_does_not_discard_other_results(bridge, tmp_path):
     assert 'error' in jobs[0]
 
 
+def test_blocked_dual_preview_cannot_authorize_an_install(bridge, tmp_path):
+    from test_distribution_install import _package
+
+    kk, kks = tmp_path / 'KK', tmp_path / 'KKS'
+    (kk / 'mods').mkdir(parents=True)
+    kks.mkdir()
+    settings.save({'kk_game_dir': str(kk), 'kks_game_dir': str(kks)})
+    (kk / 'mods/old.zipmod').write_bytes(_package('same', game='', version=b'old'))
+    source = tmp_path / 'new.zipmod'
+    source.write_bytes(_package('same', game='', version=b'new'))
+    state = finish(bridge, bridge.start_distribution_preview(str(source), 'BOTH'))
+    assert state['status'] == 'done', state
+    plan = state['result']
+    assert plan['installBlocked'] and plan['installCount'] == 1
+    assert not bridge.start_distribution_install(str(source), 'BOTH', plan['planHash'])['ok']
+    assert not list(kks.iterdir())
+
+
 def test_distribution_requires_matching_single_use_preview(bridge, tmp_path, monkeypatch):
     from core import write_guard
     from test_distributions import _coordinate, _mod, _zip

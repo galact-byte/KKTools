@@ -144,6 +144,7 @@ export const App: React.FC = () => {
 
   // Mod / 场景 / 更新 / 日志 / 设置状态
   const [mods, setMods] = useState<ModSummaryItem[]>([])
+  const modIndexVersion = useRef(0)
   const [scanningMods, setScanningMods] = useState(false)
   const [modScanProgress, setModScanProgress] = useState('')
   const [sceneResult, setSceneResult] = useState<SceneAnalysisResult | null>(null)
@@ -834,9 +835,11 @@ export const App: React.FC = () => {
 
   const handleCheckEditorMods = async () => {
     if (!editorCard || editorCard.isDemo) return
+    const version = modIndexVersion.current
     setCheckingEditorMods(true)
     const res = await backend.checkCardMods(editorCard.path)
     setCheckingEditorMods(false)
+    if (version !== modIndexVersion.current) return
     if (!res.ok || !res.data) {
       notify(`缺失检测失败：${res.error}`, 'error')
       return
@@ -877,7 +880,25 @@ export const App: React.FC = () => {
     }
   }
 
+  const invalidateModChecks = () => {
+    setEditorModCheck(null)
+    setModalModCheck(null)
+    return ++modIndexVersion.current
+  }
+
+  const refreshCachedMods = async () => {
+    const version = invalidateModChecks()
+    const res = await backend.getCachedMods()
+    if (version !== modIndexVersion.current) return
+    if (res.ok && res.data) {
+      setMods(res.data.items)
+    } else {
+      notify('无法刷新 Mod 列表，请在 Mod 仓库重新扫描。', 'warn')
+    }
+  }
+
   const handleScanMods = async () => {
+    const version = modIndexVersion.current
     setScanningMods(true)
     setModScanProgress('正在准备扫描 Mod 目录…')
     const dirs: string[] = []
@@ -902,6 +923,9 @@ export const App: React.FC = () => {
       notify(`Mod 索引失败：${done.error}`, 'error')
       return
     }
+    // 较早的扫描可能在安装后才被轮询到，此时以后台最新快照为准。
+    if (version !== modIndexVersion.current) return refreshCachedMods()
+    invalidateModChecks()
     setMods(done.data.items)
     notify(`Mod 索引完成，共 ${done.data.total} 个 zipmod`, 'ok')
     appendLog('ok', 'MOD', `增量索引完成：${done.data.total} 个 zipmod`)
@@ -1220,6 +1244,7 @@ export const App: React.FC = () => {
         {activePage === 'share' && (
           <SharePage
             config={config}
+            onInstalled={() => void refreshCachedMods()}
             defaultOutDir={config.output_dir}
             onNotify={notify}
             onLog={appendLog}
@@ -1340,9 +1365,11 @@ export const App: React.FC = () => {
         }}
         onCheckCardMods={async () => {
           if (!modalCard || modalCard.isDemo) return
+          const version = modIndexVersion.current
           setModalCheckingMods(true)
           const res = await backend.checkCardMods(modalCard.path)
           setModalCheckingMods(false)
+          if (version !== modIndexVersion.current) return
           if (!res.ok || !res.data) {
             notify(`缺失检测失败：${res.error}`, 'error')
             return

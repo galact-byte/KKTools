@@ -658,10 +658,11 @@ export const PackPage: React.FC<{
 /* ---- 2. 分享整理页（真实接通 core.share） ---- */
 export const SharePage: React.FC<{
   config: AppConfig
+  onInstalled: () => void
   defaultOutDir: string
   onNotify: (msg: string, tone?: 'info' | 'ok' | 'warn' | 'error') => void
   onLog: (level: LogEntry['level'], source: string, msg: string) => void
-}> = ({ config, defaultOutDir, onNotify, onLog }) => {
+}> = ({ config, defaultOutDir, onInstalled, onNotify, onLog }) => {
   const [tab, setTab] = useState<'export' | 'import' | 'distribution' | 'organize' | 'convert'>('export')
   const [installBusy, setInstallBusy] = useState(false)
   // 导出态
@@ -937,7 +938,7 @@ export const SharePage: React.FC<{
         </div>
 
         <div key={tab} className="kk-tab-enter">
-          {tab === 'distribution' && <DistributionInstaller config={config} onBusyChange={setInstallBusy} />}
+          {tab === 'distribution' && <DistributionInstaller config={config} onBusyChange={setInstallBusy} onInstalled={onInstalled} />}
           {tab === 'export' && (
             <section className="kk-surface flex flex-col gap-4 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1466,6 +1467,10 @@ export const ModPage: React.FC<{
   const [toolBusy, setToolBusy] = useState(false)
   const [toolMsg, setToolMsg] = useState('')
   const [visibleModCount, setVisibleModCount] = useState(300)
+
+  useEffect(() => {
+    setCheckResult(null)
+  }, [mods])
 
   useEffect(() => {
     setVisibleModCount(300)

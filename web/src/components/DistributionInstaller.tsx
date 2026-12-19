@@ -5,31 +5,34 @@ import { backend, waitTask } from '../lib/bridge'
 import { formatCardTypeBadge } from '../lib/cardDisplay'
 import {
   canInstallDistribution, conversionHint, distributionConfirmation, distributionCounts, distributionDropPath,
-  distributionLocations, distributionNotice, distributionRowKey, distributionSize, dualTargetIssue, filterDistributionFiles, installGames,
+  distributionLocations, distributionNotice, distributionRowKey, distributionSize, distributionVersionWarnings,
+  dualTargetIssue, filterDistributionFiles, installGames, isNotRecommended, isRiskyInstall,
   needsOverwriteConfirmation, overwriteConfirmation, sameConversions, toggleConversion, type ReviewedDistribution,
 } from '../lib/distribution'
 import type { AppConfig } from '../types/kk'
 import type {
-  DistributionAction, DistributionFile, DistributionGame, DistributionInstallResult, DistributionPreview, OverwriteMode,
+  DistributionChoices, DistributionFile, DistributionFilter, DistributionGame, DistributionInstallResult, DistributionPreview, OverwriteMode,
 } from '../types/distribution'
 import { ConfirmModal } from './ConfirmModal'
 
-const actions = { all: '全部', copy: '安装', overwrite: '覆盖', duplicate: '重复', skip: '跳过' }
-const colors = { copy: 'primary', overwrite: 'danger', duplicate: 'text-muted', skip: 'warning' }
+const actions = { all: '全部', copy: '安装', overwrite: '覆盖', notRecommended: '不建议安装', optional: '未勾选', duplicate: '重复', skip: '跳过' }
+const colors = { copy: 'primary', overwrite: 'danger', optional: 'text-muted', duplicate: 'text-muted', skip: 'warning' }
 const overwriteHints = {
-  keep: '先预览安装位置，确认后再复制。保留源文件和已有文件。',
+  keep: '只在升级 Mod 时备份并覆盖原文件，保留其他已有文件。',
   ask: '覆盖前会列出要替换的文件，确认后备份并覆盖。',
   silent: '确认安装后会先备份，再替换标为「覆盖」的文件，不再单独提醒。',
 }
 const kinds: Record<string, string> = { mod: 'Mod', png: 'PNG', jpg: '图片', txt: '文本', unknown: '未识别' }
 
-export function DistributionInstaller({ config, onBusyChange }: {
+export function DistributionInstaller({ config, onBusyChange, onInstalled }: {
   config: AppConfig
   onBusyChange?: (busy: boolean) => void
+  onInstalled?: () => void
 }) {
   const [game, setGame] = useState<DistributionGame>(!config.kk_game_dir && config.kks_game_dir ? 'KKS' : 'KK')
   const [path, setPath] = useState('')
   const [conversions, setConversions] = useState<string[]>([])
+  const [choices, setChoices] = useState<DistributionChoices>({})
   const [preview, setPreview] = useState<ReviewedDistribution | null>(null)
   const [result, setResult] = useState<DistributionInstallResult | null>(null)
   const [progress, setProgress] = useState<{ message: string; percent: number } | null>(null)
@@ -42,7 +45,8 @@ export function DistributionInstaller({ config, onBusyChange }: {
   const roots = { KK: config.kk_game_dir.trim(), KKS: config.kks_game_dir.trim() }
   const dualIssue = dualTargetIssue(roots)
   const ready = game === 'BOTH' ? !dualIssue : !!roots[game]
-  const canInstall = !progress && !error && canInstallDistribution(preview, path, game, roots, mode, conversions)
+  const canInstall = !progress && !error && canInstallDistribution(preview, path, game, roots, mode, conversions, choices)
+  const hasRiskyInstall = !!preview?.report.files.some(isRiskyInstall)
   const compact = !!(preview || result || progress)
 
   useEffect(() => {
@@ -63,6 +67,7 @@ export function DistributionInstaller({ config, onBusyChange }: {
     pendingDrop.current = null
     setDragging(false)
     setConversions([])
+    setChoices({})
     setPreview(null)
     setResult(null)
     setError('')
@@ -94,7 +99,7 @@ export function DistributionInstaller({ config, onBusyChange }: {
       const value = await distributionDropPath(event.nativeEvent, request.signal)
       if (request.signal.aborted) return
       setPath(value)
-      if (ready) void run(false, value, [])
+      if (ready) void run(false, value, [], {})
     } catch (err) {
       if (!request.signal.aborted) setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -102,7 +107,7 @@ export function DistributionInstaller({ config, onBusyChange }: {
     }
   }
 
-  async function run(install: boolean, source = path.trim(), selected = conversions) {
+  async function run(install: boolean, source = path.trim(), selected = conversions, nextChoices = choices) {
     if (locked.current || !source || !ready || (install && !canInstall)) return
     locked.current = true
     onBusyChange?.(true)
@@ -110,6 +115,7 @@ export function DistributionInstaller({ config, onBusyChange }: {
     if (install) reset()
     else {
       setConversions(selected)
+      setChoices(nextChoices)
       setConfirming(null)
       setError('')
       setResult(null)
@@ -118,19 +124,24 @@ export function DistributionInstaller({ config, onBusyChange }: {
     try {
       const start = install && preview
         ? await backend.startDistributionInstall(source, game, preview.report.planHash, mode, confirming === 'overwrite')
-        : await backend.startDistributionPreview(source, game, mode, selected)
+        : await backend.startDistributionPreview(source, game, mode, selected, nextChoices)
       if (!start.ok || !start.data) throw new Error(start.error || '未能启动任务')
       const done = await waitTask<DistributionPreview | DistributionInstallResult>(
         start.data.taskId, ({ message, percent }) => setProgress({ message, percent }),
       )
       if (!done.ok || !done.data) throw new Error(done.error || '任务结果已失效，请重新预览')
       if ('files' in done.data) {
+        // 仅保留这次预览仍然适用的选择。
+        setChoices(done.data.choices ?? {})
         setPreview({ source, report: done.data })
         if (!sameConversions(selected, done.data.conversions)) {
           setConversions(done.data.conversions ?? [])
           setError('可转换的卡片已变化，请核对选择并重新预览。')
         }
-      } else setResult(done.data)
+      } else {
+        setResult(done.data)
+        onInstalled?.()
+      }
     } catch (err) {
       setError((install ? '安装未完成。' : '') + (err instanceof Error ? err.message : String(err)))
     } finally {
@@ -160,7 +171,7 @@ export function DistributionInstaller({ config, onBusyChange }: {
           覆盖安装
           <select className="kk-input h-9 w-auto text-[13px]" value={mode} disabled={!!progress}
             onChange={(e) => { reset(); setMode(e.target.value as OverwriteMode) }}>
-            <option value="keep">不覆盖</option>
+            <option value="keep">仅覆盖升级的 Mod</option>
             <option value="ask">覆盖时提醒</option>
             <option value="silent">静默覆盖</option>
           </select>
@@ -224,18 +235,19 @@ export function DistributionInstaller({ config, onBusyChange }: {
           <div className="kk-progress-bar"><div className="kk-progress-fill" style={{ width: `${progress.percent}%` }} /></div>
         </div>
       )}
-      {error && <p role="alert" className="break-all text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="whitespace-pre-line break-all text-[var(--danger)]">{error}</p>}
       {result && (
         <div role="status" className="kk-surface-alt flex items-start gap-2 p-3">
           <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-[var(--success)]" />
           <div className="min-w-0">
-            <p className="font-semibold text-[var(--text-strong)]">安装完成 · 新增 {result.copied - (result.overwritten ?? 0)} 项 · 覆盖 {result.overwritten ?? 0} 项 · 重复 {result.duplicates} 项 · 跳过 {result.skipped} 项</p>
+            <p className="font-semibold text-[var(--text-strong)]">安装完成 · 新增 {result.copied - (result.overwritten ?? 0)} 项 · 覆盖 {result.overwritten ?? 0} 项 · 重复 {result.duplicates} 项 · 跳过 {result.skipped} 项{result.unselected ? ` · 未勾选 ${result.unselected} 项` : ''}</p>
             {distributionLocations(result.targetRoot, result.targetRoots).map((line) => (
               <p key={line} className="mt-1 break-all text-[12px] text-[var(--text-muted)]">{line}</p>
             ))}
             {distributionLocations(result.backupRoot, result.backupRoots).map((line) => (
               <p key={line} className="mt-1 break-all text-[12px]">备份位置　{line}</p>
             ))}
+            {result.indexWarning && <p className="mt-1 break-all text-[var(--warning)]">{result.indexWarning}</p>}
           </div>
         </div>
       )}
@@ -248,15 +260,19 @@ export function DistributionInstaller({ config, onBusyChange }: {
               </h3>
               <p role="status" className="mt-1 text-[12px] text-[var(--text-muted)]">
                 {progress ? `正在更新清单… ${progress.percent}%` : error ? '清单待更新，请重新预览。' :
+                  preview.report.installBlocked ? '双目标安装已暂停，两边都不会写入。' :
                   canInstall ? `预计写入 ${distributionSize(preview.report.installBytes)}` :
-                  preview.report.installCount ? '请核对游戏目录并重新预览。' : '没有需要安装的文件。'}
+                  preview.report.installCount ? '请核对游戏目录并重新预览。' :
+                  preview.report.files.some((item) => item.action === 'optional' && !isNotRecommended(item)) ? '请勾选需要安装的项目。' :
+                  preview.report.files.some((item) => item.action === 'optional') ? '不建议安装的项目默认不勾选。' : '没有需要安装的文件。'}
               </p>
             </div>
             <button type="button" className="kk-btn kk-btn-primary" disabled={!canInstall} onClick={() => setConfirming('install')}>
-              <FolderInput size={14} />安装 {preview.report.installCount} 项
+              <FolderInput size={14} />{preview.report.installBlocked ? '存在冲突' : `安装 ${preview.report.installCount} 项`}
             </button>
           </div>
-          <PreviewFiles report={preview.report} conversions={conversions} busy={!!progress || !!confirming}
+          <PreviewFiles report={preview.report} conversions={conversions} choices={choices} busy={!!progress || !!confirming}
+            onChoice={(id, checked) => void run(false, path.trim(), conversions, { ...choices, [id]: checked })}
             onToggle={(id) => void run(false, path.trim(), toggleConversion(conversions, id))} />
         </>
       )}
@@ -266,7 +282,9 @@ export function DistributionInstaller({ config, onBusyChange }: {
           title: '确认覆盖已有文件', confirmLabel: '确认覆盖并安装', cancelLabel: '返回清单', danger: true,
           message: overwriteConfirmation(preview.report), onConfirm: () => void run(true),
         } : {
-          title: '确认安装配布包', confirmLabel: '确认安装',
+          title: hasRiskyInstall ? '清单含不建议安装的文件' : '确认安装配布包',
+          confirmLabel: mode === 'keep' && preview.report.overwriteCount ? '确认升级并安装' : '确认安装',
+          danger: hasRiskyInstall || (mode === 'keep' && preview.report.overwriteCount > 0),
           message: distributionConfirmation(preview),
           onConfirm: () => needsOverwriteConfirmation(preview.report) ? setConfirming('overwrite') : void run(true),
         }} onClose={() => setConfirming(null)} />,
@@ -276,14 +294,16 @@ export function DistributionInstaller({ config, onBusyChange }: {
   )
 }
 
-interface ConversionControls {
+interface PreviewControls {
   conversions: string[]
+  choices: DistributionChoices
+  onChoice: (id: string, checked: boolean) => void
   busy: boolean
   onToggle: (id: string) => void
 }
 
-function PreviewFiles({ report, ...controls }: ConversionControls & { report: DistributionPreview }) {
-  const [action, setAction] = useState<DistributionAction | 'all'>('all')
+function PreviewFiles({ report, ...controls }: PreviewControls & { report: DistributionPreview }) {
+  const [action, setAction] = useState<DistributionFilter>('all')
   const [search, setSearch] = useState('')
   const [limit, setLimit] = useState(50)
   const counts = distributionCounts(report.files)
@@ -291,6 +311,17 @@ function PreviewFiles({ report, ...controls }: ConversionControls & { report: Di
   const dual = report.game === 'BOTH'
   return (
     <>
+      {report.installBlocked && (
+        <div role="alert" className="max-h-28 space-y-1 overflow-y-auto text-[12px] text-[var(--danger)]">
+          <p className="font-semibold">请先处理以下冲突，再重新预览。</p>
+          {report.files.filter((item) => item.installConflict).map((item) => (
+            <p key={distributionRowKey(item)} className="break-all">{item.installGame} · {item.path} · {item.installReason}</p>
+          ))}
+        </div>
+      )}
+      {report.files.some((item) => item.encodingWarning) && (
+        <p role="alert" className="text-[12px] text-[var(--danger)]">检测到文件乱码且无法自动恢复，建议自行重命名后再安装配布包。</p>
+      )}
       {installGames.map((game) => {
         const plugin = report.stilettos?.[game] ?? (game === report.game ? report.stiletto : undefined)
         if (!plugin || !report.files.some((item) => item.stiletto && (item.installGame ?? report.game) === game)) return null
@@ -316,6 +347,7 @@ function PreviewFiles({ report, ...controls }: ConversionControls & { report: Di
               <button type="button" key={key} aria-pressed={key === action}
                 className={`kk-btn h-8 rounded-full px-3 text-[12px] ${key === action ? 'kk-btn-primary' : ''}`}
                 onClick={() => { setAction(key); setLimit(50) }}>
+                {key === 'notRecommended' && counts[key] > 0 && <AlertTriangle size={13} />}
                 {actions[key]} {counts[key]}
               </button>
             ))}
@@ -340,8 +372,8 @@ function PreviewFiles({ report, ...controls }: ConversionControls & { report: Di
   )
 }
 
-function FileRow({ item, dual, conversions, busy, onToggle }: ConversionControls & { item: DistributionFile; dual: boolean }) {
-  const { kind, game, action, conversionId, conversionTarget } = item
+function FileRow({ item, dual, conversions, choices, busy, onToggle, onChoice }: PreviewControls & { item: DistributionFile; dual: boolean }) {
+  const { kind, game, action, choiceId, conversionId, conversionTarget } = item
   const label = item.stiletto ? '鞋跟配置'
     : kind === 'character' || kind === 'coordinate' || kind === 'scene'
       ? formatCardTypeBadge(kind, game) : kinds[kind] || '其他'
@@ -355,20 +387,47 @@ function FileRow({ item, dual, conversions, busy, onToggle }: ConversionControls
             {dual && item.installGame && (
               <span className="rounded bg-[var(--primary-soft)] px-1.5 text-[var(--primary)]">目标 {item.installGame}</span>
             )}
-            <span>{item.path}</span>
+            {isNotRecommended(item) && (
+              <span className="rounded bg-[var(--danger-soft)] px-1.5 font-semibold text-[var(--danger)]">不建议安装</span>
+            )}
+            <span className={item.encodingWarning ? 'text-[var(--danger)]' : undefined}>{item.path}</span>
             <span className="font-normal text-[var(--text-muted)]">
               {label}{game && game !== '?' && ` · ${game}`}{item.convertedFrom && ' · 自动转换副本'}
             </span>
+            {kind === 'mod' && item.version && (
+              <span className={action === 'overwrite' ? 'text-[var(--danger)]' : 'text-[var(--text-muted)]'}>
+                {item.upgradeFrom ? `${item.upgradeFrom} → ${item.version}` : item.version}
+              </span>
+            )}
+            {choiceId && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--primary)]"
+                onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                <input type="checkbox" className="h-3.5 w-3.5 accent-[var(--primary)]" disabled={busy}
+                  checked={choices[choiceId] ?? item.selected ?? false} onChange={(e) => onChoice(choiceId, e.target.checked)} />
+                {item.choiceLabel || '安装此项'}
+              </label>
+            )}
             {kind === 'character' && conversionId && conversionTarget && (
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--primary)]"
                 onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                 <input type="checkbox" className="h-3.5 w-3.5 accent-[var(--primary)]" checked={conversions.includes(conversionId)}
                   disabled={busy} onChange={() => onToggle(conversionId)} />
-                创建 {conversionTarget} 自动转换副本并安装
+                创建 {conversionTarget} 自动转换副本{!isNotRecommended(item) && '并安装'}
               </label>
             )}
           </p>
+          {item.installWarning && (
+            <p className="flex items-start gap-1.5 font-semibold text-[var(--danger)]">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <span>{item.installWarning}</span>
+            </p>
+          )}
           {item.destination && <p className="text-[var(--text-muted)]">→ {item.destination}</p>}
+          {distributionVersionWarnings(item).map((warning, i) => (
+            <p key={i} className={warning.includes('Mod冲突') ? 'text-[var(--danger)]' : 'text-[var(--warning)]'}>
+              {warning}
+            </p>
+          ))}
           {item.conversionError && <p className="text-[var(--danger)]">{item.conversionError}</p>}
           <p className={issueCount || action === 'skip' ? 'text-[var(--warning)]' : 'text-[var(--text-muted)]'}>
             {summary}
