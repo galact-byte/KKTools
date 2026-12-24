@@ -14,6 +14,13 @@ from test_large_library_and_author import _make_card_bytes, _wait_task
 from web_bridge import KKToolsBridge, _TaskManager
 
 
+def test_task_manager_is_available_without_the_web_bridge():
+    from core.task_manager import TaskManager
+
+    assert _TaskManager is TaskManager
+    assert not TaskManager().has_running()
+
+
 @pytest.fixture
 def library(tmp_path, monkeypatch):
     app = tmp_path / 'app'
@@ -251,5 +258,5 @@ def test_completed_task_records_are_bounded_and_expire(monkeypatch):
     assert manager.get(ids[0]) is None
     assert manager.get(ids[-1])['result'] == 'small-result'
     clock = time.monotonic()
-    monkeypatch.setattr('web_bridge.time.monotonic', lambda: clock + 11)
+    monkeypatch.setattr('core.task_manager.time.monotonic', lambda: clock + 11)
     assert manager.get(ids[-1]) is None
